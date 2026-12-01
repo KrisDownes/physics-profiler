@@ -23,6 +23,9 @@ class MJCFBodySpec:
     friction: tuple[float, float, float] = (0.4, 0.005, 0.0001)
     solref: tuple[float, float] = (0.004, 1.0)
     solimp: tuple[float, float, float] = (0.95, 0.99, 0.001)
+    condim: int = 3
+    density: float = 0.0
+    viscosity: float = 0.0
     initial_pos: tuple[float, float, float] = (0.0, 0.0, 0.5)
     gravity: tuple[float, float, float] = (0.0, 0.0, -9.81)
     timestep: float = 0.001
@@ -37,6 +40,10 @@ class MJCFBodySpec:
             raise ValueError("geom size components must be strictly positive")
         if self.timestep <= 0.0:
             raise ValueError("timestep must be strictly positive")
+        if self.condim not in (1, 3, 4, 6):
+            raise ValueError(f"condim must be one of (1, 3, 4, 6), got {self.condim}")
+        if self.density < 0.0 or self.viscosity < 0.0:
+            raise ValueError("density and viscosity must be non-negative")
         expected_len = {"sphere": 1, "cylinder": 2, "box": 3}[self.geom_type]
         if len(self.size) != expected_len:
             raise ValueError(
@@ -60,15 +67,16 @@ def write_mjcf(
     """
     root = ET.Element("mujoco", {"model": spec.name})
     ET.SubElement(root, "compiler", {"angle": "radian", "autolimits": "true"})
-    ET.SubElement(
-        root,
-        "option",
-        {
-            "timestep": f"{spec.timestep:.6g}",
-            "gravity": _fmt_vec(spec.gravity),
-            "integrator": "implicitfast",
-        },
-    )
+    opt_attrs: dict[str, str] = {
+        "timestep": f"{spec.timestep:.6g}",
+        "gravity": _fmt_vec(spec.gravity),
+        "integrator": "implicitfast",
+    }
+    if spec.density > 0.0:
+        opt_attrs["density"] = f"{spec.density:.6g}"
+    if spec.viscosity > 0.0:
+        opt_attrs["viscosity"] = f"{spec.viscosity:.6g}"
+    ET.SubElement(root, "option", opt_attrs)
 
     worldbody = ET.SubElement(root, "worldbody")
     ET.SubElement(
@@ -78,19 +86,18 @@ def write_mjcf(
     )
 
     if include_ground:
-        ET.SubElement(
-            worldbody,
-            "geom",
-            {
-                "name": "ground",
-                "type": "plane",
-                "size": "5 5 0.1",
-                "friction": _fmt_vec(spec.friction),
-                "solref": _fmt_vec(spec.solref),
-                "solimp": _fmt_vec(spec.solimp),
-                "rgba": "0.85 0.85 0.85 1",
-            },
-        )
+        ground_attrs: dict[str, str] = {
+            "name": "ground",
+            "type": "plane",
+            "size": "5 5 0.1",
+            "friction": _fmt_vec(spec.friction),
+            "solref": _fmt_vec(spec.solref),
+            "solimp": _fmt_vec(spec.solimp),
+            "rgba": "0.85 0.85 0.85 1",
+        }
+        if spec.condim != 3:
+            ground_attrs["condim"] = str(spec.condim)
+        ET.SubElement(worldbody, "geom", ground_attrs)
 
     body = ET.SubElement(
         worldbody,
@@ -107,19 +114,18 @@ def write_mjcf(
             "diaginertia": _fmt_vec(spec.diaginertia),
         },
     )
-    ET.SubElement(
-        body,
-        "geom",
-        {
-            "name": f"{spec.name}_geom",
-            "type": spec.geom_type,
-            "size": _fmt_vec(spec.size),
-            "friction": _fmt_vec(spec.friction),
-            "solref": _fmt_vec(spec.solref),
-            "solimp": _fmt_vec(spec.solimp),
-            "rgba": _fmt_vec(spec.rgba),
-        },
-    )
+    geom_attrs: dict[str, str] = {
+        "name": f"{spec.name}_geom",
+        "type": spec.geom_type,
+        "size": _fmt_vec(spec.size),
+        "friction": _fmt_vec(spec.friction),
+        "solref": _fmt_vec(spec.solref),
+        "solimp": _fmt_vec(spec.solimp),
+        "rgba": _fmt_vec(spec.rgba),
+    }
+    if spec.condim != 3:
+        geom_attrs["condim"] = str(spec.condim)
+    ET.SubElement(body, "geom", geom_attrs)
 
     ET.indent(root, space="  ")
     xml_text = ET.tostring(root, encoding="unicode") + "\n"

@@ -9,7 +9,7 @@ import mujoco
 import numpy as np
 from numpy.typing import NDArray
 from scipy.ndimage import median_filter
-from scipy.optimize import brentq, least_squares, minimize
+from scipy.optimize import brentq, least_squares, minimize, minimize_scalar
 from scipy.signal import find_peaks
 from scipy.special import huber
 
@@ -31,6 +31,7 @@ class ApexProfile:
     ballistic_restitution: float
     ballistic_restitution_std: float
     ballistic_rmse_m: float
+    drag_coeff_m_inv: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class RestitutionEstimate:
     bounce_heights_m: tuple[float, ...] = ()
     impact_times_s: tuple[float, ...] = ()
     settling_time_s: float = 0.0
+    drag_coeff_m_inv: float = 0.0
 
 
 _MIN_DAMPRATIO: float = 1e-4
@@ -100,25 +102,135 @@ def restitution_to_solref(restitution: float, timeconst: float = 0.004) -> tuple
     return (float(timeconst), zeta)
 
 
+def drag_coeff_to_mujoco_density(
+    drag_coeff_m_inv: float,
+    mass_kg: float,
+    diaginertia: tuple[float, float, float],
+) -> float:
+    """Map vertical quadratic drag ``k_d`` [1/m] to MuJoCo ``<option density>`` [kg/m^3].
+
+    MuJoCo's inertia-box fluid model applies ``F_z = -0.5 * density * b_x * b_y * v_z * |v_z|``
+    where ``b_x = sqrt(6 * (I_y + I_z - I_x) / m)`` and ``b_y = sqrt(6 * (I_x + I_z - I_y) / m)``.
+    For a uniform sphere (``I = 0.4 * m * r^2``), ``b_x * b_y = 2.4 * r^2``, giving
+    ``density = 5 * m * k_d / (6 * r^2)``.
+    """
+    if drag_coeff_m_inv < 0.0 or not math.isfinite(drag_coeff_m_inv):
+        raise ValueError("drag_coeff_m_inv must be finite and non-negative")
+    if mass_kg <= 0.0 or not math.isfinite(mass_kg):
+        raise ValueError("mass_kg must be finite and strictly positive")
+    if drag_coeff_m_inv == 0.0:
+        return 0.0
+    ix, iy, iz = (float(diaginertia[0]), float(diaginertia[1]), float(diaginertia[2]))
+    bx_sq = 6.0 * (iy + iz - ix) / mass_kg
+    by_sq = 6.0 * (ix + iz - iy) / mass_kg
+    if bx_sq <= 0.0 or by_sq <= 0.0:
+        raise ValueError("diaginertia violates rigid-body triangle inequality for inertia-box area")
+    area_box = math.sqrt(bx_sq * by_sq)
+    return float(2.0 * mass_kg * drag_coeff_m_inv / area_box)
+
+
+def ballistic_drag_state(
+    tau: NDArray[np.float64] | float,
+    z0: float,
+    v0: float,
+    gravity: float,
+    drag_coeff: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Exact closed-form solution ``(z(tau), v(tau))`` to ``z'' = -g - k_d * z' * |z'|``.
+
+    Smoothly handles ascending, descending, apex-crossing, and negative ``tau`` extrapolation,
+    reducing identically to the vacuum parabola as ``drag_coeff -> 0``.
+    """
+    tau_arr = np.atleast_1d(np.asarray(tau, dtype=np.float64))
+    if drag_coeff <= 1e-8:
+        z_out = z0 + v0 * tau_arr - 0.5 * gravity * tau_arr * tau_arr
+        v_out = v0 - gravity * tau_arr
+        return z_out, v_out
+
+    vt = math.sqrt(gravity / drag_coeff)
+    omega = math.sqrt(gravity * drag_coeff)
+    z_out = np.empty_like(tau_arr)
+    v_out = np.empty_like(tau_arr)
+
+    if v0 >= 0.0:
+        phi0 = math.atan(v0 / vt)
+        tau_ap = phi0 / omega
+        z_ap = z0 + 0.5 * math.log(1.0 + (v0 / vt) ** 2) / drag_coeff
+        asc = tau_arr <= tau_ap
+        if np.any(asc):
+            ang = np.clip(phi0 - omega * tau_arr[asc], -0.499 * math.pi, 0.499 * math.pi)
+            v_out[asc] = vt * np.tan(ang)
+            z_out[asc] = z0 + np.log(np.cos(ang) / math.cos(phi0)) / drag_coeff
+        if np.any(~asc):
+            s = omega * (tau_arr[~asc] - tau_ap)
+            v_out[~asc] = -vt * np.tanh(s)
+            z_out[~asc] = z_ap - (np.logaddexp(s, -s) - math.log(2.0)) / drag_coeff
+    else:
+        u0 = abs(v0) / vt
+        if u0 < 1.0 - 1e-9:
+            alpha0 = math.atanh(u0)
+            tau_ap = -alpha0 / omega
+            z_ap = z0 - 0.5 * math.log(max(1e-12, 1.0 - u0 * u0)) / drag_coeff
+            asc = tau_arr < tau_ap
+        else:
+            tau_ap = -float("inf")
+            z_ap = z0
+            asc = np.zeros_like(tau_arr, dtype=bool)
+        if np.any(asc):
+            ang = np.clip(omega * (tau_ap - tau_arr[asc]), 0.0, 0.499 * math.pi)
+            v_out[asc] = vt * np.tan(ang)
+            z_out[asc] = z_ap + np.log(np.cos(ang)) / drag_coeff
+        if np.any(~asc):
+            s = omega * tau_arr[~asc]
+            # Numerically stable log(cosh(s) + u0 * sinh(s)) for all s and u0 >= 0
+            abs_s = np.abs(s)
+            sgn_s = np.where(s >= 0.0, 1.0, -1.0)
+            e_neg = np.exp(-2.0 * abs_s)
+            num_term = np.maximum(1e-12, 0.5 * (1.0 + e_neg) + 0.5 * u0 * sgn_s * (1.0 - e_neg))
+            log_arg = abs_s + np.log(num_term)
+            z_out[~asc] = z0 - log_arg / drag_coeff
+            v_num = sgn_s * (1.0 - e_neg) + u0 * (1.0 + e_neg)
+            v_den = (1.0 + e_neg) + u0 * sgn_s * (1.0 - e_neg)
+            v_out[~asc] = -vt * (v_num / np.maximum(1e-12, v_den))
+
+    return z_out, v_out
+
+
 def _fit_ballistic_arc(
-    t_seg: NDArray[np.float64], z_seg: NDArray[np.float64], gravity: float
+    t_seg: NDArray[np.float64],
+    z_seg: NDArray[np.float64],
+    gravity: float,
+    drag_coeff: float = 0.0,
 ) -> tuple[float, float, float, NDArray[np.float64]]:
-    """Robustly fit z(t) = z0 + v0 * (t - t0) - 0.5 * g * (t - t0)^2."""
+    """Robustly fit vertical ballistic arc with optional quadratic aerodynamic drag ``k_d``."""
     t0 = float(t_seg[0])
     dt = t_seg - t0
     y_lin = z_seg + 0.5 * gravity * dt * dt
 
     p_init = np.polyfit(dt, y_lin, 1)
+    if drag_coeff <= 1e-8:
+        opt = least_squares(
+            lambda p: (p[1] + p[0] * dt) - y_lin,
+            p_init,
+            loss="soft_l1",
+            f_scale=0.008,
+        )
+        v0 = float(opt.x[0])
+        z0 = float(opt.x[1])
+        res = z_seg - (z0 + v0 * dt - 0.5 * gravity * dt * dt)
+        return t0, v0, z0, res
+
     opt = least_squares(
-        lambda p: (p[1] + p[0] * dt) - y_lin,
+        lambda p: ballistic_drag_state(dt, float(p[1]), float(p[0]), gravity, drag_coeff)[0] - z_seg,
         p_init,
         loss="soft_l1",
         f_scale=0.008,
+        max_nfev=60,
     )
     v0 = float(opt.x[0])
     z0 = float(opt.x[1])
-    res = z_seg - (z0 + v0 * dt - 0.5 * gravity * dt * dt)
-    return t0, v0, z0, res
+    z_pred, _ = ballistic_drag_state(dt, z0, v0, gravity, drag_coeff)
+    return t0, v0, z0, z_seg - z_pred
 
 
 def detect_bounce_apexes(
@@ -126,10 +238,19 @@ def detect_bounce_apexes(
     z_m: NDArray[np.float64],
     *,
     gravity: float = 9.81,
+    drag_coeff: float | None = None,
+    estimate_drag: bool = False,
 ) -> ApexProfile:
-    """Extract sub-frame bounce apex heights h_1, h_2, ..., impact times, and settling time."""
+    """Extract sub-frame bounce apex heights h_1, h_2, ..., impact times, and settling time.
+
+    Optionally models quadratic aerodynamic drag ``z'' = -g - k_d * z' * |z'|`` either with a
+    known ``drag_coeff`` [1/m] or by estimating ``k_d`` jointly across all ballistic arcs with
+    BIC parsimony selection when ``estimate_drag=True``.
+    """
     if gravity <= 0.0 or not math.isfinite(gravity):
         raise ValueError("gravity must be finite and strictly positive")
+    if drag_coeff is not None and (drag_coeff < 0.0 or not math.isfinite(drag_coeff)):
+        raise ValueError("drag_coeff must be finite and non-negative when provided")
 
     t_arr = np.asarray(t, dtype=np.float64)
     z_arr = np.asarray(z_m, dtype=np.float64)
@@ -237,8 +358,7 @@ def detect_bounce_apexes(
         raise ValueError("No floor impact and rebound detected in vertical trajectory")
 
     boundaries = [0, *troughs.tolist(), len(t_arr) - 1]
-    arcs: dict[int, tuple[float, float, float, NDArray[np.float64], int, int]] = {}
-    inlier_residuals: list[NDArray[np.float64]] = []
+    seg_slices: list[tuple[int, int, int]] = []
     settling_time = float(t_arr[-1])
 
     for seg_idx in range(len(boundaries) - 1):
@@ -259,10 +379,49 @@ def detect_bounce_apexes(
 
         if e_i - s_i + 1 < 3:
             continue
+        seg_slices.append((seg_idx, s_i, e_i))
 
+    # Resolve global quadratic drag coefficient k_d [1/m]
+    if drag_coeff is not None:
+        kd_fit = float(drag_coeff)
+    elif estimate_drag and len(seg_slices) > 0:
+        def _joint_drag_rss(kd_val: float) -> float:
+            total = 0.0
+            for _, s_i, e_i in seg_slices:
+                _, _, _, r_seg = _fit_ballistic_arc(
+                    t_arr[s_i : e_i + 1], z_arr[s_i : e_i + 1], gravity, drag_coeff=kd_val
+                )
+                total += float(np.sum(r_seg * r_seg))
+            return total
+
+        rss_zero = _joint_drag_rss(0.0)
+        n_total = sum(e_i - s_i + 1 for _, s_i, e_i in seg_slices)
+        opt_kd = minimize_scalar(
+            _joint_drag_rss,
+            bounds=(0.0, 2.0),
+            method="bounded",
+            options={"xatol": 1e-3, "maxiter": 25},
+        )
+        kd_cand = float(opt_kd.x)
+        rss_cand = float(opt_kd.fun)
+        if (
+            kd_cand >= 0.015
+            and rss_zero > 1e-12
+            and rss_cand < rss_zero
+            and (n_total * math.log(max(rss_cand, 1e-15) / rss_zero) + math.log(max(n_total, 2)) <= -6.0)
+        ):
+            kd_fit = kd_cand
+        else:
+            kd_fit = 0.0
+    else:
+        kd_fit = 0.0
+
+    arcs: dict[int, tuple[float, float, float, NDArray[np.float64], int, int]] = {}
+    inlier_residuals: list[NDArray[np.float64]] = []
+    for seg_idx, s_i, e_i in seg_slices:
         t_seg = t_arr[s_i : e_i + 1]
         z_seg = z_arr[s_i : e_i + 1]
-        t0, v0, z0, res = _fit_ballistic_arc(t_seg, z_seg, gravity)
+        t0, v0, z0, res = _fit_ballistic_arc(t_seg, z_seg, gravity, drag_coeff=kd_fit)
         med_abs = float(np.median(np.abs(res))) * 1.4826
         inliers = res[np.abs(res) <= max(0.015, 4.0 * med_abs)]
         seg_rmse = (
@@ -278,8 +437,9 @@ def detect_bounce_apexes(
     if 0 in arcs:
         t0_0, v0_0, z0_0, _, _, _ = arcs[0]
         dt0 = float(t_arr[0]) - t0_0
-        h0_est = z0_0 + v0_0 * dt0 - 0.5 * gravity * dt0 * dt0
-        v0_est = v0_0 - gravity * dt0
+        z0_arr, v0_arr = ballistic_drag_state(dt0, z0_0, v0_0, gravity, kd_fit)
+        h0_est = float(z0_arr[0])
+        v0_est = float(v0_arr[0])
     else:
         h0_est = float(z_med[0])
         v0_est = 0.0
@@ -301,20 +461,21 @@ def detect_bounce_apexes(
         tR, vR0, zR0, _, sR, eR = right
         tb = float(t_arr[tr_idx])
 
-        dL = tb - tL
-        cL = zL0 + vL0 * dL - 0.5 * gravity * dL * dL
-        vL = vL0 - gravity * dL
+        zL_arr, vL_arr = ballistic_drag_state(tb - tL, zL0, vL0, gravity, kd_fit)
+        cL, vL = float(zL_arr[0]), float(vL_arr[0])
 
-        dR = tb - tR
-        cR = zR0 + vR0 * dR - 0.5 * gravity * dR * dR
-        vR = vR0 - gravity * dR
+        zR_arr, vR_arr = ballistic_drag_state(tb - tR, zR0, vR0, gravity, kd_fit)
+        cR, vR = float(zR_arr[0]), float(vR_arr[0])
 
         if vL >= -1e-3 or vR <= 1e-3:
             continue
 
         tau_imp = float(np.clip(-(cR - cL) / (vR - vL), -max_shift, max_shift))
-        v_in = vL - gravity * tau_imp
-        v_out = vR - gravity * tau_imp
+        t_imp_k = tb + tau_imp
+        _, v_in_arr = ballistic_drag_state(t_imp_k - tL, zL0, vL0, gravity, kd_fit)
+        _, v_out_arr = ballistic_drag_state(t_imp_k - tR, zR0, vR0, gravity, kd_fit)
+        v_in = float(v_in_arr[0])
+        v_out = float(v_out_arr[0])
         if v_in >= -1e-3 or v_out <= 0.0:
             continue
 
@@ -324,14 +485,22 @@ def detect_bounce_apexes(
 
         restitutions.append(float(np.clip(e_k, 0.0, 1.0)))
         weights.append(float(v_in * v_in))
-        impact_times.append(tb + tau_imp)
+        impact_times.append(t_imp_k)
 
-        # Sub-frame apex of post-impact arc k+1 from fitted parabola
-        t_ap = float(np.clip(tR + vR0 / gravity, t_arr[sR], t_arr[eR]))
-        dt_ap = t_ap - tR
-        z_ap = float(zR0 + vR0 * dt_ap - 0.5 * gravity * dt_ap * dt_ap)
+        # Sub-frame apex of post-impact arc k+1 (exact for both vacuum and quadratic drag)
+        if kd_fit <= 1e-8:
+            t_ap = float(np.clip(tR + vR0 / gravity, t_arr[sR], t_arr[eR]))
+        else:
+            vt = math.sqrt(gravity / kd_fit)
+            omega = math.sqrt(gravity * kd_fit)
+            if vR0 >= 0.0:
+                tau_ap_rel = math.atan(vR0 / vt) / omega
+            else:
+                tau_ap_rel = -math.atanh(min(0.999, abs(vR0) / vt)) / omega
+            t_ap = float(np.clip(tR + tau_ap_rel, t_arr[sR], t_arr[eR]))
+        z_ap_arr, _ = ballistic_drag_state(t_ap - tR, zR0, vR0, gravity, kd_fit)
         apex_times.append(t_ap)
-        apex_zs.append(z_ap)
+        apex_zs.append(float(z_ap_arr[0]))
 
     if not restitutions:
         raise ValueError("Failed to reconstruct valid pre/post-impact ballistic arcs")
@@ -358,6 +527,7 @@ def detect_bounce_apexes(
         ballistic_restitution=e_mean,
         ballistic_restitution_std=e_std,
         ballistic_rmse_m=overall_rmse,
+        drag_coeff_m_inv=kd_fit,
     )
 
 
@@ -391,6 +561,9 @@ def _optimize_solref_with_mujoco_oracle(
     radius = profile.floor_z_m
     mass = 0.2
     inertia = 0.4 * mass * radius * radius
+    density_mj = drag_coeff_to_mujoco_density(
+        profile.drag_coeff_m_inv, mass, (inertia, inertia, inertia)
+    )
     spec = MJCFBodySpec(
         name="oracle_body",
         geom_type="sphere",
@@ -399,6 +572,7 @@ def _optimize_solref_with_mujoco_oracle(
         diaginertia=(inertia, inertia, inertia),
         solref=(0.004, 0.25),
         solimp=solimp,
+        density=density_mj,
         initial_pos=(0.0, 0.0, z_start),
         gravity=(0.0, 0.0, -gravity),
         timestep=dt_sim,
@@ -510,13 +684,15 @@ def estimate_vertical_restitution(
     dampratio_bounds: tuple[float, float] = (0.02, 5.0),
     solimp: tuple[float, float, float] = (0.95, 0.99, 0.001),
     use_mujoco_oracle: bool = True,
+    drag_coeff: float | None = None,
+    estimate_drag: bool = False,
 ) -> RestitutionEstimate:
     """Identify bounce restitution and MuJoCo ``solref`` from a vertical drop/bounce.
 
-    First extracts sub-frame bounce apexes ``h_1, h_2, ...`` and contact/settling timing,
-    then runs a bounded ``scipy.optimize`` search with headless MuJoCo rollouts as the
-    exact forward soft-contact oracle to find ``solref = (timeconst, dampratio)`` minimizing
-    multi-bounce apex and trajectory error.
+    First extracts sub-frame bounce apexes ``h_1, h_2, ...``, optional quadratic aerodynamic
+    drag ``k_d`` [1/m], and contact/settling timing, then runs a bounded ``scipy.optimize``
+    search with headless MuJoCo rollouts as the exact forward soft-contact oracle to find
+    ``solref = (timeconst, dampratio)`` minimizing multi-bounce apex and trajectory error.
     """
     if solref_timeconst is not None and (
         not math.isfinite(solref_timeconst) or solref_timeconst <= 0.0
@@ -525,7 +701,9 @@ def estimate_vertical_restitution(
 
     t_arr = np.asarray(t, dtype=np.float64)
     z_arr = np.asarray(z_m, dtype=np.float64)
-    profile = detect_bounce_apexes(t_arr, z_arr, gravity=gravity)
+    profile = detect_bounce_apexes(
+        t_arr, z_arr, gravity=gravity, drag_coeff=drag_coeff, estimate_drag=estimate_drag
+    )
 
     if len(profile.apex_z_m) == 0:
         tc_dead = float(solref_timeconst) if solref_timeconst is not None else 0.004
@@ -539,6 +717,7 @@ def estimate_vertical_restitution(
             bounce_heights_m=(),
             impact_times_s=profile.impact_times_s,
             settling_time_s=profile.settling_time_s,
+            drag_coeff_m_inv=profile.drag_coeff_m_inv,
         )
 
     if use_mujoco_oracle:
@@ -567,4 +746,5 @@ def estimate_vertical_restitution(
         bounce_heights_m=profile.bounce_heights_m,
         impact_times_s=profile.impact_times_s,
         settling_time_s=profile.settling_time_s,
+        drag_coeff_m_inv=profile.drag_coeff_m_inv,
     )

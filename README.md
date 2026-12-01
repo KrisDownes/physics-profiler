@@ -24,7 +24,12 @@ $$e(\zeta) = \begin{cases} \exp\!\left(-\dfrac{\zeta}{\sqrt{1-\zeta^2}}\,\operat
 
 We invert $e(\zeta)$ to machine precision (`brentq`) as an analytical warm-start, then run a bounded `scipy.optimize` search using **C-batched headless MuJoCo rollouts** as the exact forward oracle. Across multi-height drops, jointly optimizing `solimp = (d0, dwidth, width)` captures real-world velocity-dependent viscoelastic surface softening natively inside MuJoCo.
 
-### 3. Real-Time 2D `(e, mu)` Online Particle Filter & Risk-Sensitive Particle MPC (`physics/online_filter.py`)
+For light objects (ping-pong balls, foam, empty boxes), `estimate_drag=True` solves the exact closed-form quadratic aerodynamic drag equation ($\ddot{z} = -g - k_d \dot{z}|\dot{z}|$) with BIC parsimony selection and maps $k_d$ directly to MuJoCo's inertia-box fluid density (`<option density="...">`, $\rho = 2 m k_d / (b_x b_y)$). On a noisy 60 FPS ping-pong ball drop (`m = 2.7 g`, `r = 20 mm`, $\rho = 1.225\text{ kg/m}^3$), enabling drag cuts restitution error from **`15.2%` → `0.48%`** and trajectory RMSE from **`18.1 mm` → `1.7 mm`** (`10.5×`) while BIC rejects spurious drag (`k_d = 0`) on heavy objects.
+
+### 3. Joint 2D Oblique Toss & Rolling Resistance (`physics/oblique.py`)
+From a single 2D side-on oblique toss `(t, x, z)`, `estimate_oblique_contact` jointly calibrates `solref`, tangential Coulomb sliding friction ($\mu_s$), and `condim="6"` rolling resistance ($\mu_r$) by warm-starting from rigid-body oblique impulse mechanics (automatically flagging the rolling-without-slipping lower-bound regime) and post-bounce deceleration ($\mu_r = |a_{\text{roll}}| r (1 + \kappa)/g$), then refining jointly against a headless `condim="6"` MuJoCo 2D forward oracle.
+
+### 4. Real-Time 2D `(e, mu)` Online Particle Filter & Risk-Sensitive Particle MPC (`physics/online_filter.py`)
 A 512-particle recursive Bayesian filter with sub-frame impact-time interpolation and exact solid-sphere oblique impulse mechanics:
 
 $$v_x^+ = \max\!\left(\frac{5}{7} v_x^-,\; v_x^- - \mu(1 + e)|v_{\text{in}}|\right)$$
@@ -35,7 +40,7 @@ $$\mathbf{p}^* = \frac{\sum_{i=1}^{N} (w_i / \Delta t_i^2)\,\mathbf{p}_i^*}{\sum
 
 which automatically hedges toward short-horizon, low-$e$ impacts before bounce while collapsing to the exact intercept once the posterior sharpens.
 
-### 4. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
+### 5. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
 Computes exact mass, CoM, and principal diagonal inertia tensors for primitives (`box`, `cylinder`, `sphere`), arbitrary 3D point-mass clouds (central tensor + `eigvalsh`), multi-point static balance tests, and nonlinear large-angle compound-pendulum swings (RK4 + Steiner's theorem). Every `InertiaEstimate` enforces $m > 0$, $I_i > 0$, and the rigid-body triangle inequalities ($I_i + I_j \ge I_k$).
 
 ---
@@ -82,17 +87,18 @@ physics-profiler/
 │   └── motion_track.py       # Deduplicated median-bg subpixel centroid tracker
 ├── physics/
 │   ├── friction.py           # Savitzky-Golay + rotating-frame Newton-Euler slip-onset solver
-│   ├── restitution.py        # Sub-frame apex detection + unilateral inversion + MuJoCo oracle
+│   ├── restitution.py        # Sub-frame apex detection, quadratic drag, unilateral inversion & oracle
+│   ├── oblique.py            # Joint 2D oblique-impact (solref, mu_slide, mu_roll) condim=6 SysID
 │   ├── joint_sysid.py        # Multi-trajectory joint (solref, solimp) SysID
-│   ├── online_filter.py      # 4.5-10 kHz 2D (e, mu) recursive Bayesian particle filter
+│   ├── online_filter.py      # 4.1 kHz 2D (e, mu) particle filter + Risk-Sensitive Particle MPC
 │   └── inertia.py            # Primitives, point clouds, balance tests, nonlinear pendulum, checks
 ├── export/
-│   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, friction, solref/imp)
+│   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, condim, density, solref)
 │   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
 ├── benchmarks/
 │   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
-├── tests/                    # 39 unit, recovery, adversarial, CLI, and benchmark tests
+├── tests/                    # 44 unit, recovery, adversarial, CLI, drag, oblique & benchmark tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
 └── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
 ```
