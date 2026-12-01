@@ -227,3 +227,144 @@ def test_online_filter_rejects_glare_outliers_and_latency_floors_pmpc() -> None:
     assert z_fast > 0.02
 
 
+def test_transparent_object_triggers_silhouette_fallback() -> None:
+    """Semi-transparent object sliding over periodic stripes falls back cleanly from NCC to silhouette."""
+    h, w = 180, 420
+    fps = 60.0
+    n_frames = 40
+    # Periodic horizontal/vertical striped tablecloth background
+    bg = np.full((h, w, 3), 180, dtype=np.uint8)
+    for x in range(0, w, 24):
+        bg[:, x : x + 12, :] = np.array([70, 60, 175], dtype=np.uint8)
+    for y in range(0, h, 24):
+        bg[y : y + 8, :, :] = np.array([220, 220, 220], dtype=np.uint8)
+
+    true_cx = np.empty(n_frames, dtype=np.float64)
+    frames: list[np.ndarray] = []
+    for k in range(n_frames):
+        cx = 100.0 + 6.5 * k
+        true_cx[k] = cx
+        fr = bg.copy().astype(np.float32)
+        x0, x1 = int(round(cx - 18)), int(round(cx + 18))
+        y0, y1 = 60, 120
+        # Translucent bottle refracting 75% of the striped background + 25% bright tint (locks NCC on stripes -> fallback!)
+        fr[y0:y1, x0:x1, :] = 0.75 * fr[y0:y1, x0:x1, :] + 0.25 * np.array([255.0, 255.0, 240.0])
+        frames.append(np.clip(fr, 0, 255).astype(np.uint8))
+
+    trk = track_frames_illumination_invariant(
+        frames, fps=fps, min_area_px=200.0, border_margin_px=60, allow_silhouette_fallback=True
+    )
+    assert len(trk.t) >= 25
+    assert float(np.ptp(trk.uv_px[:, 0])) > 180.0
+    idx = np.round(trk.t * fps).astype(int)
+    assert float(np.median(np.abs(trk.uv_px[:, 0] - true_cx[idx]))) < 8.0
+
+
+def test_spinning_planar_friction_eliminates_spin_bias_in_mujoco() -> None:
+    """Fast-spinning MuJoCo box: naive friction is biased low, limit-surface solver recovers mu_k."""
+    import math
+    import mujoco
+    from export.mjcf_writer import MJCFBodySpec, write_mjcf
+    from physics.friction import estimate_spinning_planar_friction
+
+    m = 0.094
+    hx, hy, hz = 0.0455, 0.03275, 0.00875
+    ix = m * (4.0 * hy**2 + 4.0 * hz**2) / 12.0
+    iy = m * (4.0 * hx**2 + 4.0 * hz**2) / 12.0
+    iz = m * (4.0 * hx**2 + 4.0 * hy**2) / 12.0
+    true_mu = 0.45
+
+    spec = MJCFBodySpec(
+        name="spin_box",
+        geom_type="box",
+        size=(hx, hy, hz),
+        mass=m,
+        diaginertia=(ix, iy, iz),
+        friction=(true_mu, 0.005, 0.0001),
+        solref=(0.004, 1.0),
+        cone="elliptic",
+        initial_pos=(0.0, 0.0, hz),
+        timestep=1.0 / 6000.0,
+    )
+    mod = mujoco.MjModel.from_xml_string(write_mjcf(spec, include_ground=True))
+    dat = mujoco.MjData(mod)
+    dat.qvel[0] = 1.20
+    dat.qvel[1] = 0.40
+    dat.qvel[5] = 22.0
+    mujoco.mj_forward(mod, dat)
+
+    fps = 60.0
+    n = 48
+    t = np.arange(n, dtype=np.float64) / fps
+    xy = np.empty((n, 2), dtype=np.float64)
+    yaw = np.empty(n, dtype=np.float64)
+    for k in range(n):
+        xy[k] = dat.xpos[1, :2]
+        qw, qx, qy, qz = dat.xquat[1]
+        yaw[k] = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        mujoco.mj_step(mod, dat, nstep=100)
+
+    rng = np.random.default_rng(7)
+    xy_n = xy + rng.normal(0.0, 0.0015, xy.shape)
+    yaw_n = np.unwrap(yaw) + rng.normal(0.0, 0.015, len(yaw))
+
+    est = estimate_spinning_planar_friction(
+        t, xy_n, yaw_n, half_extents_m=(hx, hy), footprint="box_corners"
+    )
+    # Naive translational model underestimates mu_k by > 8%; limit-surface solver fixes it
+    assert est.naive_mu_kinetic < true_mu - 0.035
+    assert abs(est.mu_kinetic - true_mu) < 0.025
+    assert est.spin_bias_correction > 0.03
+    assert math.degrees(est.fit_rmse_yaw_rad) < 12.0
+
+
+def test_live_webcam_3d_aruco_plane_calibration_headless(tmp_path) -> None:
+    """live_webcam.py auto-calibrates 3D tilted floor plane from an ArUco marker on frame 1."""
+    from live_webcam import run_live_demo
+    from tests.test_plane_calib_and_flat_friction import _look_at_extrinsics, _project_world_pts
+    from tracker.plane_calib import approximate_intrinsics
+
+    w, h = 640, 480
+    intr = approximate_intrinsics(w, h, hfov_deg=65.0)
+    cam_pos = np.array([0.15, -0.95, 0.72], dtype=np.float64)
+    R_cw, t_cw = _look_at_extrinsics(cam_pos, np.array([0.0, 0.10, 0.0]))
+
+    marker_size_m = 0.12
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    marker_px = 180
+    border_px = 30
+    marker_img = cv2.aruco.generateImageMarker(aruco_dict, 0, marker_px)
+    patch = np.full((marker_px + 2 * border_px, marker_px + 2 * border_px), 255, dtype=np.uint8)
+    patch[border_px : border_px + marker_px, border_px : border_px + marker_px] = marker_img
+    full_half = 0.5 * marker_size_m * (marker_px + 2 * border_px) / marker_px
+    patch_w = np.array(
+        [[-full_half, full_half, 0.0], [full_half, full_half, 0.0], [full_half, -full_half, 0.0], [-full_half, -full_half, 0.0]],
+        dtype=np.float64,
+    )
+    dst = _project_world_pts(patch_w, R_cw, t_cw, intr).astype(np.float32)
+    s = float(patch.shape[0] - 1)
+    src = np.array([[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]], dtype=np.float32)
+    H_warp = cv2.getPerspectiveTransform(src, dst)
+    base_gray = np.full((h, w), 200, dtype=np.uint8)
+    cv2.warpPerspective(patch, H_warp, (w, h), dst=base_gray, borderMode=cv2.BORDER_TRANSPARENT)
+    base_bgr = cv2.cvtColor(base_gray, cv2.COLOR_GRAY2BGR)
+
+    vid_path = tmp_path / "tilted_aruco_live.mp4"
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
+    for k in range(15):
+        fr = base_bgr.copy()
+        cv2.circle(fr, (100 + k * 15, 360), 14, (20, 40, 220), -1)
+        writer.write(fr)
+    writer.release()
+
+    stats = run_live_demo(
+        source=str(vid_path),
+        aruco_plane_size_m=marker_size_m,
+        hfov_deg=65.0,
+        headless=True,
+    )
+    assert stats["plane_calibrated"] == 1.0
+    assert abs(stats["cam_height_m"] - float(cam_pos[2])) < 0.05
+
+
+

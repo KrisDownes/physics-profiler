@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -34,6 +36,22 @@ class FlatFrictionEstimate:
     slide_distance_m: float
     slide_dir_xy: tuple[float, float]
     fit_rmse_m: float
+
+
+ContactFootprint = Literal["box_corners", "box_uniform", "disk"]
+
+
+@dataclass(frozen=True)
+class SpinningFrictionEstimate:
+    """Estimated kinetic friction from a coupled translating + spinning 2D planar slide."""
+
+    mu_kinetic: float
+    initial_vel_xy_mps: tuple[float, float]
+    initial_omega_rps: float
+    fit_rmse_pos_m: float
+    fit_rmse_yaw_rad: float
+    naive_mu_kinetic: float
+    spin_bias_correction: float
 
 
 def _validate_inputs(
@@ -483,4 +501,196 @@ def estimate_flat_surface_friction(
         slide_distance_m=slide_dist,
         slide_dir_xy=slide_dir,
         fit_rmse_m=rmse,
+    )
+
+
+def _footprint_quadrature(
+    footprint: ContactFootprint, half_extents_m: tuple[float, float]
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return body-frame contact quadrature points ``(xi, eta, weights)`` summing to 1."""
+    hx, hy = float(half_extents_m[0]), float(half_extents_m[1])
+    if hx <= 0.0 or hy <= 0.0 or not (math.isfinite(hx) and math.isfinite(hy)):
+        raise ValueError("half_extents_m must be finite and strictly positive")
+    if footprint == "box_corners":
+        xi = np.array([-hx, hx, hx, -hx], dtype=np.float64)
+        eta = np.array([-hy, -hy, hy, hy], dtype=np.float64)
+        w = np.full(4, 0.25, dtype=np.float64)
+        return xi, eta, w
+    if footprint == "box_uniform":
+        pts_1d, w_1d = np.polynomial.legendre.leggauss(5)
+        gx, gy = np.meshgrid(pts_1d * hx, pts_1d * hy, indexing="ij")
+        gw = np.outer(w_1d, w_1d)
+        gw = gw / float(np.sum(gw))
+        return gx.ravel(), gy.ravel(), gw.ravel()
+    if footprint == "disk":
+        r_max = 0.5 * (hx + hy)
+        u_r, w_r = np.polynomial.legendre.leggauss(4)
+        # Map [-1, 1] -> r in [0, r_max] with area Jacobian r dr
+        r_nodes = 0.5 * r_max * (u_r + 1.0)
+        r_weights = w_r * r_nodes
+        angles = np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
+        rr, aa = np.meshgrid(r_nodes, angles, indexing="ij")
+        ww = np.broadcast_to(r_weights[:, None], rr.shape)
+        ww = ww / float(np.sum(ww))
+        return (rr * np.cos(aa)).ravel(), (rr * np.sin(aa)).ravel(), ww.ravel()
+    raise ValueError(f"Unknown contact footprint: {footprint}")
+
+
+def _integrate_spinning_slide(
+    t: NDArray[np.float64],
+    state0: NDArray[np.float64],
+    mu_k: float,
+    gravity: float,
+    rho_g_sq: float,
+    xi: NDArray[np.float64],
+    eta: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    is_axisymmetric: bool,
+) -> NDArray[np.float64]:
+    """RK4 integrate exact planar limit-surface coupled translation + yaw spin-down."""
+    n = len(t)
+    out = np.empty((n, 3), dtype=np.float64)
+    x, y, psi, vx, vy, om = [float(v) for v in state0]
+    out[0] = (x, y, psi)
+    eps_sq = 1e-8
+    mug = mu_k * gravity
+    inv_rho2 = 1.0 / rho_g_sq
+
+    def _deriv(p_psi: float, p_vx: float, p_vy: float, p_om: float) -> tuple[float, float, float, float, float, float]:
+        if is_axisymmetric:
+            rx, ry = xi, eta
+        else:
+            c, s = math.cos(p_psi), math.sin(p_psi)
+            rx = xi * c - eta * s
+            ry = xi * s + eta * c
+        vsx = p_vx - p_om * ry
+        vsy = p_vy + p_om * rx
+        sp = np.sqrt(vsx * vsx + vsy * vsy + eps_sq)
+        if float(np.max(sp)) < 2e-3:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        inv_sp = weights / sp
+        ax = -mug * float(np.sum(inv_sp * vsx))
+        ay = -mug * float(np.sum(inv_sp * vsy))
+        alpha = -mug * inv_rho2 * float(np.sum(inv_sp * (rx * vsy - ry * vsx)))
+        return p_vx, p_vy, p_om, ax, ay, alpha
+
+    for i in range(n - 1):
+        h_tot = float(t[i + 1] - t[i])
+        n_sub = max(1, int(math.ceil(h_tot / 0.005)))
+        h = h_tot / n_sub
+        for _ in range(n_sub):
+            k1 = _deriv(psi, vx, vy, om)
+            if k1[0] == 0.0 and k1[1] == 0.0 and k1[2] == 0.0:
+                vx = vy = om = 0.0
+                break
+            k2 = _deriv(psi + 0.5 * h * k1[2], vx + 0.5 * h * k1[3], vy + 0.5 * h * k1[4], om + 0.5 * h * k1[5])
+            k3 = _deriv(psi + 0.5 * h * k2[2], vx + 0.5 * h * k2[3], vy + 0.5 * h * k2[4], om + 0.5 * h * k2[5])
+            k4 = _deriv(psi + h * k3[2], vx + h * k3[3], vy + h * k3[4], om + h * k3[5])
+            v_prev = math.hypot(vx, vy)
+            om_prev = abs(om)
+            x += (h / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+            y += (h / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+            psi += (h / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2])
+            vx_n = vx + (h / 6.0) * (k1[3] + 2.0 * k2[3] + 2.0 * k3[3] + k4[3])
+            vy_n = vy + (h / 6.0) * (k1[4] + 2.0 * k2[4] + 2.0 * k3[4] + k4[4])
+            om_n = om + (h / 6.0) * (k1[5] + 2.0 * k2[5] + 2.0 * k3[5] + k4[5])
+            # Arrest numerical overshoot past zero-velocity rest
+            if (vx * vx_n + vy * vy_n) <= 0.0 and v_prev < 0.06:
+                vx_n = vy_n = 0.0
+            if (om * om_n) <= 0.0 and om_prev < 0.3:
+                om_n = 0.0
+            vx, vy, om = vx_n, vy_n, om_n
+        out[i + 1] = (x, y, psi)
+    return out
+
+
+def estimate_spinning_planar_friction(
+    t: NDArray[np.float64],
+    xy_m: NDArray[np.float64],
+    yaw_rad: NDArray[np.float64],
+    *,
+    half_extents_m: tuple[float, float],
+    footprint: ContactFootprint = "box_corners",
+    gyration_radius_m: float | None = None,
+    gravity: float = 9.81,
+) -> SpinningFrictionEstimate:
+    """Identify true Coulomb ``mu_k`` from a coupled translating + spinning 2D planar slide.
+
+    When an asymmetric or off-center object spins while sliding on a flat surface, local
+    contact slip velocity ``v + omega x r`` reduces net translational deceleration, biasing
+    purely translational estimators low by 15-40%. Integrating the exact planar limit-surface
+    friction integral over the contact footprint recovers unbiased ``mu_k``.
+    """
+    t_arr = np.asarray(t, dtype=np.float64)
+    xy_arr = np.asarray(xy_m, dtype=np.float64)
+    psi_arr = np.unwrap(np.asarray(yaw_rad, dtype=np.float64))
+    if t_arr.ndim != 1 or xy_arr.ndim != 2 or xy_arr.shape != (len(t_arr), 2) or len(psi_arr) != len(t_arr):
+        raise ValueError("t (N,), xy_m (N, 2), and yaw_rad (N,) must have matching shapes")
+    if len(t_arr) < 10:
+        raise ValueError("At least 10 samples are required for spinning planar friction estimation")
+    if np.any(np.diff(t_arr) <= 0.0):
+        raise ValueError("Timestamps t must be strictly monotonically increasing")
+
+    xi, eta, weights = _footprint_quadrature(footprint, half_extents_m)
+    if gyration_radius_m is None:
+        if footprint == "disk":
+            r_eff = 0.5 * (half_extents_m[0] + half_extents_m[1])
+            rho_g = r_eff / math.sqrt(2.0)
+        else:
+            rho_g = math.sqrt((half_extents_m[0] ** 2 + half_extents_m[1] ** 2) / 3.0)
+    else:
+        if gyration_radius_m <= 0.0 or not math.isfinite(gyration_radius_m):
+            raise ValueError("gyration_radius_m must be finite and strictly positive")
+        rho_g = float(gyration_radius_m)
+
+    # Naive translational baseline (shows exact spin-induced bias)
+    naive_est = estimate_flat_surface_friction(t_arr, xy_arr, gravity=gravity, auto_trim_push=False)
+    k_q = min(8, len(t_arr))
+    dt_q = t_arr[:k_q] - t_arr[0]
+    vx0_g = float(np.polyfit(dt_q, xy_arr[:k_q, 0], 2)[1])
+    vy0_g = float(np.polyfit(dt_q, xy_arr[:k_q, 1], 2)[1])
+    om0_g = float(np.polyfit(dt_q, psi_arr[:k_q], 2)[1])
+    mu0_g = float(np.clip(naive_est.mu_kinetic * 1.15, 0.02, 2.0))
+
+    p0 = np.array([xy_arr[0, 0], xy_arr[0, 1], psi_arr[0], vx0_g, vy0_g, om0_g, mu0_g], dtype=np.float64)
+    is_axi = footprint == "disk"
+    rho_g_sq = rho_g * rho_g
+
+    def _residuals(params: NDArray[np.float64]) -> NDArray[np.float64]:
+        sim = _integrate_spinning_slide(
+            t_arr, params[:6], float(params[6]), gravity, rho_g_sq, xi, eta, weights, is_axi
+        )
+        rx = sim[:, 0] - xy_arr[:, 0]
+        ry = sim[:, 1] - xy_arr[:, 1]
+        rpsi = rho_g * (sim[:, 2] - psi_arr)
+        return np.concatenate([rx, ry, rpsi])
+
+    opt = least_squares(
+        _residuals,
+        x0=p0,
+        bounds=(
+            [-np.inf, -np.inf, -np.inf, -30.0, -30.0, -80.0, 0.01],
+            [np.inf, np.inf, np.inf, 30.0, 30.0, 80.0, 2.5],
+        ),
+        loss="soft_l1",
+        f_scale=0.02,
+        max_nfev=200,
+    )
+
+    best = opt.x
+    sim_best = _integrate_spinning_slide(
+        t_arr, best[:6], float(best[6]), gravity, rho_g_sq, xi, eta, weights, is_axi
+    )
+    rmse_pos = float(np.sqrt(np.mean(np.sum((sim_best[:, :2] - xy_arr) ** 2, axis=1))))
+    rmse_yaw = float(np.sqrt(np.mean((sim_best[:, 2] - psi_arr) ** 2)))
+    mu_hat = float(best[6])
+
+    return SpinningFrictionEstimate(
+        mu_kinetic=mu_hat,
+        initial_vel_xy_mps=(float(best[3]), float(best[4])),
+        initial_omega_rps=float(best[5]),
+        fit_rmse_pos_m=rmse_pos,
+        fit_rmse_yaw_rad=rmse_yaw,
+        naive_mu_kinetic=naive_est.mu_kinetic,
+        spin_bias_correction=mu_hat - naive_est.mu_kinetic,
     )

@@ -116,6 +116,7 @@ def diagnose_planar_motion(
     mu_std = _jacobian_mu_std(tau_post, s_post, est.initial_speed_mps, est.mu_kinetic, gravity)
     if not math.isfinite(mu_std):
         mu_std = 0.05
+    mu_std = min(mu_std, 2.0)
 
     # Active decelerating phase (strictly before stopping) for constant vs. time-varying accel BIC
     act_mask = t_post <= est.stop_time_s - 0.02

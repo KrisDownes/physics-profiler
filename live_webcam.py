@@ -22,6 +22,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from physics.online_filter import OnlineBouncePhysicsFilter
+from tracker.plane_calib import (
+    FloorPlaneCalibration,
+    approximate_intrinsics,
+    calibrate_plane_from_aruco,
+    project_pixels_to_plane,
+)
 
 
 def _parse_roi(roi_str: str | None) -> tuple[int, int, int, int] | None:
@@ -47,6 +53,8 @@ def run_live_demo(
     headless: bool = False,
     start_s: float = 0.0,
     end_s: float | None = None,
+    aruco_plane_size_m: float | None = None,
+    hfov_deg: float = 65.0,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run live streaming tracking + online Bayesian physics inference + bounce prediction overlay."""
@@ -97,6 +105,12 @@ def run_live_demo(
 
     rx, ry, rw, rh = roi if roi is not None else (0, 0, frame_w, frame_h)
     v_floor = floor_v_px if floor_v_px is not None else (ry + rh - 25)
+    intrinsics = approximate_intrinsics(frame_w, frame_h, hfov_deg=hfov_deg)
+    plane_calib: FloorPlaneCalibration | None = None
+    if aruco_plane_size_m is not None and is_file:
+        plane_calib = calibrate_plane_from_aruco(
+            buffered_frames[0], aruco_plane_size_m, intrinsics
+        )
 
     writer: cv2.VideoWriter | None = None
     if record_path is not None:
@@ -168,16 +182,47 @@ def run_live_demo(
                 prev_uv = detected_uv
 
             vis = frame.copy()
+            if aruco_plane_size_m is not None and plane_calib is None:
+                plane_calib = calibrate_plane_from_aruco(frame, aruco_plane_size_m, intrinsics)
+            if plane_calib is not None:
+                # Project 3D floor axes (0.15 m) onto live frame so user sees 3D plane lock
+                rvec_p, _ = cv2.Rodrigues(plane_calib.R_cam_world)
+                axes_w = np.array(
+                    [[0.0, 0.0, 0.0], [0.15, 0.0, 0.0], [0.0, 0.15, 0.0], [0.0, 0.0, 0.15]],
+                    dtype=np.float64,
+                )
+                axes_px, _ = cv2.projectPoints(
+                    axes_w, rvec_p, plane_calib.t_cam_world, plane_calib.camera_matrix, plane_calib.dist_coeffs
+                )
+                ap = axes_px.reshape(4, 2).astype(int)
+                o_pt = (int(ap[0, 0]), int(ap[0, 1]))
+                cv2.line(vis, o_pt, (int(ap[1, 0]), int(ap[1, 1])), (0, 0, 255), 2)
+                cv2.line(vis, o_pt, (int(ap[2, 0]), int(ap[2, 1])), (0, 255, 0), 2)
+                cv2.line(vis, o_pt, (int(ap[3, 0]), int(ap[3, 1])), (255, 100, 0), 2)
+
             cv2.rectangle(vis, (rx, ry), (rx + rw, ry + rh), (0, 220, 255), 2)
             cv2.line(vis, (rx, v_floor), (rx + rw, v_floor), (120, 120, 255), 1)
 
+            table_xy_str = ""
             if detected_uv is not None:
                 u_px, v_px = detected_uv
-                x_m = u_px / ppm
+                if plane_calib is not None:
+                    try:
+                        pt_w = project_pixels_to_plane(
+                            np.array([[u_px, v_px]], dtype=np.float64),
+                            plane_calib,
+                            z_height_m=ball_radius_m,
+                        )[0]
+                        x_m = float(pt_w[0])
+                        table_xy_str = f" | 3D floor=({pt_w[0]:+.2f},{pt_w[1]:+.2f})m"
+                    except ValueError:
+                        x_m = u_px / ppm
+                else:
+                    x_m = u_px / ppm
                 z_m = max(ball_radius_m, (v_floor - v_px) / ppm + ball_radius_m)
 
                 t_inf0 = time.perf_counter()
-                last_post = pf.update(t_now, z_m)
+                last_post = pf.update(t_now, z_m, x_m)
                 infer_us_list.append((time.perf_counter() - t_inf0) * 1e6)
 
                 trail.append((int(round(u_px)), int(round(v_px))))
@@ -255,11 +300,16 @@ def run_live_demo(
             cv2.addWeighted(overlay, 0.70, vis, 0.30, 0.0, vis)
 
             avg_us = float(np.mean(infer_us_list[-30:])) if infer_us_list else 0.0
+            plane_hud = (
+                f"3D Plane: LOCKED (cam_z={plane_calib.cam_pos_world[2]:.2f}m, err={plane_calib.reproj_rmse_px:.2f}px){table_xy_str}"
+                if plane_calib is not None
+                else f"Scale: {ppm:.0f} px/m | Keys: [B]=re-bg [C]=re-plane [Space]=reset [Q]=quit"
+            )
             lines = [
                 f"LIVE ONLINE PHYSICS | {avg_us:5.0f} us/frame ({(1e6 / avg_us) if avg_us > 1 else 0:,.0f} Hz)",
-                f"e = {last_post.e_mean:.3f} +/- {last_post.e_std:.3f}  (90% CI: [{last_post.e_ci90[0]:.2f}, {last_post.e_ci90[1]:.2f}])",
+                f"e = {last_post.e_mean:.3f} +/- {last_post.e_std:.3f}  mu = {last_post.mu_mean:.2f} (90% CI: [{last_post.e_ci90[0]:.2f}, {last_post.e_ci90[1]:.2f}])",
                 f"solref = ({last_post.solref_mean[0]:.4f}, {last_post.solref_mean[1]:.3f}) | impacts={last_post.n_impacts_observed}",
-                "Keys: [B]=re-bg  [Space]=reset filter  [Q]=quit",
+                plane_hud,
             ]
             for r_i, txt in enumerate(lines):
                 cv2.putText(
@@ -277,6 +327,8 @@ def run_live_demo(
                 if key == ord("b"):
                     bg_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     trail.clear()
+                if key == ord("c") and aruco_plane_size_m is not None:
+                    plane_calib = calibrate_plane_from_aruco(frame, aruco_plane_size_m, intrinsics)
                 if key == ord(" "):
                     pf = OnlineBouncePhysicsFilter(
                         n_particles=512,
@@ -304,6 +356,8 @@ def run_live_demo(
         "final_e_std": last_post.e_std,
         "n_impacts": float(last_post.n_impacts_observed),
         "mean_infer_us": float(np.mean(infer_us_list)) if infer_us_list else 0.0,
+        "plane_calibrated": 1.0 if plane_calib is not None else 0.0,
+        "cam_height_m": float(plane_calib.cam_pos_world[2]) if plane_calib is not None else 0.0,
     }
 
 
@@ -323,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=float, default=None)
     parser.add_argument("--start-s", type=float, default=0.0)
     parser.add_argument("--end-s", type=float, default=None)
+    parser.add_argument("--aruco-plane-mm", type=float, default=None, help="Auto-calibrate 3D floor plane from flat ArUco marker (side in mm)")
+    parser.add_argument("--hfov-deg", type=float, default=65.0, help="Camera horizontal FOV in degrees for 3D ArUco plane calibration")
     parser.add_argument("--record", type=str, default=None, help="Save annotated live demo to MP4")
     parser.add_argument("--headless", action="store_true", help="Run without opening a GUI window")
     parser.add_argument("--seed", type=int, default=42)
@@ -342,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         headless=args.headless,
         start_s=args.start_s,
         end_s=args.end_s,
+        aruco_plane_size_m=(args.aruco_plane_mm / 1000.0) if args.aruco_plane_mm is not None else None,
+        hfov_deg=args.hfov_deg,
         seed=args.seed,
     )
     print(stats)

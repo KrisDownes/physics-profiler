@@ -150,6 +150,65 @@ def segment_motion_trials(
     return episodes if episodes else [(0, len(frames))]
 
 
+def _track_silhouette_fallback(
+    work_frames: Sequence[NDArray[np.uint8]],
+    bg: NDArray[np.uint8],
+    fps: float,
+    *,
+    rx0: int,
+    ry0: int,
+    min_area_px: float,
+    use_bottom_contact: bool = False,
+) -> PixelTrack | None:
+    """Track moving foreground silhouette centroid (handles transparent/refractive objects)."""
+    ts: list[float] = []
+    uvs: list[tuple[float, float]] = []
+    confs: list[float] = []
+    prev_uv: tuple[float, float] | None = None
+    for idx, frame in enumerate(work_frames):
+        fg = _shadow_free_foreground_mask(frame, bg, diff_thresh=20.0)
+        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cands: list[tuple[float, float, float, int]] = []
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area < min_area_px:
+                continue
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            moments = cv2.moments(cnt)
+            if moments["m00"] <= 0.0:
+                continue
+            cx = float(moments["m10"] / moments["m00"])
+            cy = float(by + bh) if use_bottom_contact else float(moments["m01"] / moments["m00"])
+            cands.append((area, cx, cy, bx))
+        if not cands:
+            continue
+        detached = [c for c in cands if c[3] > 10]
+        pool = detached if detached else cands
+        if prev_uv is not None:
+            near = [c for c in pool if math.hypot(c[1] - prev_uv[0], c[2] - prev_uv[1]) < 180.0]
+            if not near:
+                continue
+            chosen = min(
+                near,
+                key=lambda c: math.hypot(c[1] - prev_uv[0], c[2] - prev_uv[1]) - 0.002 * c[0],
+            )
+        else:
+            chosen = max(pool, key=lambda c: c[0])
+        prev_uv = (chosen[1], chosen[2])
+        ts.append(idx / fps)
+        uvs.append((chosen[1] + rx0, chosen[2] + ry0))
+        confs.append(0.5)
+
+    if len(ts) < 6:
+        return None
+    return PixelTrack(
+        t=np.asarray(ts, dtype=np.float64),
+        uv_px=np.asarray(uvs, dtype=np.float64),
+        confidence=np.asarray(confs, dtype=np.float64),
+        fps=float(fps),
+    )
+
+
 def track_frames_illumination_invariant(
     frames: Sequence[NDArray[np.uint8]],
     fps: float,
@@ -162,6 +221,8 @@ def track_frames_illumination_invariant(
     search_radius_px: int = 75,
     min_corr: float = 0.35,
     template_alpha: float = 0.15,
+    allow_silhouette_fallback: bool = True,
+    use_bottom_contact: bool = False,
     source: str = "",
 ) -> PixelTrack:
     """Track an object robustly across shadows and specular sunbeams using zero-mean NCC.
@@ -207,6 +268,7 @@ def track_frames_illumination_invariant(
         bx -= rx0
         by -= ry0
         seed_idx = 0 if init_frame_idx is None else int(np.clip(init_frame_idx, 0, len(work_frames) - 1))
+        bg = work_frames[0]
     else:
         # Build deduplicated temporal median background so objects present at frame 0 work cleanly
         distinct: list[int] = [0]
@@ -356,16 +418,70 @@ def track_frames_illumination_invariant(
     fwd = _run_dir(range(seed_idx + 1, len(work_frames)), cx0, cy0, tmpl0)
     bwd = _run_dir(range(seed_idx - 1, -1, -1), cx0, cy0, tmpl0)
     all_pts = list(reversed(bwd)) + [(seed_idx, cx0 + rx0, cy0 + ry0, 1.0)] + fwd
-    if len(all_pts) < 3:
-        raise ValueError("NCC tracker lost lock after fewer than 3 frames")
-
-    return PixelTrack(
-        t=np.asarray([p[0] / fps for p in all_pts], dtype=np.float64),
-        uv_px=np.asarray([[p[1], p[2]] for p in all_pts], dtype=np.float64),
-        confidence=np.asarray([p[3] for p in all_pts], dtype=np.float64),
-        fps=float(fps),
-        source=source,
+    ncc_track = (
+        PixelTrack(
+            t=np.asarray([p[0] / fps for p in all_pts], dtype=np.float64),
+            uv_px=np.asarray([[p[1], p[2]] for p in all_pts], dtype=np.float64),
+            confidence=np.asarray([p[3] for p in all_pts], dtype=np.float64),
+            fps=float(fps),
+            source=source,
+        )
+        if len(all_pts) >= 3
+        else None
     )
+
+    ncc_span = (
+        float(math.hypot(float(np.ptp(ncc_track.uv_px[:, 0])), float(np.ptp(ncc_track.uv_px[:, 1]))))
+        if ncc_track is not None
+        else 0.0
+    )
+
+    # Verify NCC track stays on foreground (catches drift onto periodic background stripes
+    # through transparent/refractive objects like clear plastic water bottles)
+    ncc_on_fg_frac = 1.0
+    if allow_silhouette_fallback and ncc_track is not None and len(ncc_track.t) >= 8:
+        sample_k = np.linspace(0, len(ncc_track.t) - 1, min(16, len(ncc_track.t)), dtype=int)
+        hits = 0
+        for sk in sample_k:
+            fi = int(np.clip(round(float(ncc_track.t[int(sk)]) * fps), 0, len(work_frames) - 1))
+            fg_m = _shadow_free_foreground_mask(work_frames[fi], bg, diff_thresh=20.0)
+            ux = int(round(float(ncc_track.uv_px[int(sk), 0]) - rx0))
+            vy = int(round(float(ncc_track.uv_px[int(sk), 1]) - ry0))
+            y_lo, y_hi = max(0, vy - 24), min(h_img, vy + 25)
+            x_lo, x_hi = max(0, ux - 24), min(w_img, ux + 25)
+            if y_hi > y_lo and x_hi > x_lo and float(np.mean(fg_m[y_lo:y_hi, x_lo:x_hi] > 0)) > 0.05:
+                hits += 1
+        ncc_on_fg_frac = hits / float(len(sample_k))
+
+    # Automatic silhouette fallback for transparent/refractive objects where fixed-patch NCC stalls or drifts
+    if allow_silhouette_fallback and (
+        ncc_track is None or len(ncc_track.t) < 10 or ncc_span < 55.0 or ncc_on_fg_frac < 0.45
+    ):
+        sil = _track_silhouette_fallback(
+            work_frames,
+            bg,
+            fps,
+            rx0=rx0,
+            ry0=ry0,
+            min_area_px=min_area_px,
+            use_bottom_contact=use_bottom_contact,
+        )
+        if sil is not None:
+            sil_span = float(
+                math.hypot(float(np.ptp(sil.uv_px[:, 0])), float(np.ptp(sil.uv_px[:, 1])))
+            )
+            if ncc_track is None or ncc_on_fg_frac < 0.45 or (sil_span >= max(65.0, 2.0 * ncc_span)):
+                return PixelTrack(
+                    t=sil.t,
+                    uv_px=sil.uv_px,
+                    confidence=sil.confidence,
+                    fps=sil.fps,
+                    source=source,
+                )
+
+    if ncc_track is None:
+        raise ValueError("NCC tracker lost lock after fewer than 3 frames")
+    return ncc_track
 
 
 def track_frames(

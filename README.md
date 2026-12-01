@@ -15,7 +15,7 @@ Raw second-order finite differencing of noisy 60 FPS pixel centroids amplifies p
 
 $$N/m = \max\!\bigl(0,\; g\cos\theta - 2\dot{x}\dot{\theta} - x\ddot{\theta}\bigr), \qquad \ddot{x} = g\sin\theta + x\dot{\theta}^2 - \mu_k (N/m)$$
 
-with Huber loss and parsimonious 1-DOF ($\mu_s = \mu_k$) vs. 2-DOF ($\mu_k < \mu_s$) model selection to prevent onset collinearity ($\partial x / \partial t_s = 0$ when $\mu_k = \mu_s$). For ramp-free tabletop setups, `estimate_flat_surface_friction` automatically trims the initial push/flick acceleration phase and fits the exact $C^1$ piecewise-parabolic stopping law $s(\tau) = s_0 + v_0 \tau_{\text{eff}} - \frac{1}{2}\mu_k g \tau_{\text{eff}}^2$ ($\tau_{\text{eff}} = \min(\tau, v_0 / (\mu_k g))$) directly to 2D metric tabletop slides.
+with Huber loss and parsimonious 1-DOF ($\mu_s = \mu_k$) vs. 2-DOF ($\mu_k < \mu_s$) model selection to prevent onset collinearity ($\partial x / \partial t_s = 0$ when $\mu_k = \mu_s$). For ramp-free tabletop setups, `estimate_flat_surface_friction` fits the exact $C^1$ piecewise-parabolic stopping law $s(\tau) = s_0 + v_0 \tau_{\text{eff}} - \frac{1}{2}\mu_k g \tau_{\text{eff}}^2$ directly to 2D metric slides, and `estimate_spinning_planar_friction` integrates the exact planar limit-surface friction integral over the contact footprint to eliminate the `12–40%` underestimation bias when asymmetric objects spin while sliding (`-11.9%` naive bias → `-1.2%` on a `22 rad/s` spinning MuJoCo box).
 
 ### 2. 3D Floor/Tabletop Pose & Ray-Plane Reconstruction (`tracker/plane_calib.py`)
 Robot cameras and desk webcams are almost never fronto-parallel to the motion plane. From a single flat ArUco marker (or $\ge 4$ coplanar table points), `calibrate_plane_from_aruco` solves full 3D camera pose $(R, \mathbf{t})$ via `SOLVEPNP_IPPE_SQUARE` + Levenberg-Marquardt refinement:
@@ -146,9 +146,9 @@ physics-profiler/
 │   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
 │   ├── policy_training_dr.py # Downstream pushing policy training: Calibrated Posterior vs. Wide DR
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
-├── tests/                    # 55 unit, recovery, adversarial, 3D plane, drag, oblique & DR tests
+├── tests/                    # 58 unit, recovery, adversarial, 3D plane, spin, drag, oblique & DR tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
-└── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
+└── live_webcam.py            # Live webcam / IP-stream / video-replay with 3D ArUco plane & 4 kHz filter
 ```
 
 ---
@@ -173,8 +173,8 @@ PYTHONPATH=. .venv/bin/python profile_video.py generate-marker -o data/calibrati
 # Aggregate multiple clips into calibrated MuJoCo Domain Randomization ranges
 PYTHONPATH=. .venv/bin/python profile_video.py fit-dr data/output/*_report.json -o data/output/dr_config.json
 
-# Stream live online physics inference from USB webcam or phone IP-camera
-PYTHONPATH=. .venv/bin/python live_webcam.py --camera 0 --ppm 800
+# Stream live online physics inference from USB webcam (optional 3D tilted-plane ArUco lock)
+PYTHONPATH=. .venv/bin/python live_webcam.py --camera 0 --aruco-plane-mm 80
 ```
 
 ---
