@@ -27,11 +27,23 @@ from numpy.typing import NDArray
 
 from export.mjcf_writer import MJCFBodySpec, write_mjcf
 from export.verify_overlay import verify_sim_vs_real
-from physics.friction import estimate_inclined_plane_friction
+from physics.diagnostics import diagnose_planar_motion
+from physics.friction import estimate_flat_surface_friction, estimate_inclined_plane_friction
 from physics.inertia import compute_primitive_inertia
-from physics.restitution import detect_bounce_apexes, estimate_vertical_restitution
+from physics.oblique import estimate_oblique_contact
+from physics.restitution import (
+    detect_bounce_apexes,
+    drag_coeff_to_mujoco_density,
+    estimate_vertical_restitution,
+)
 from tracker.aruco_calib import FrameCalibration, calibrate_frame
 from tracker.motion_track import track_frames
+from tracker.plane_calib import (
+    FloorPlaneCalibration,
+    approximate_intrinsics,
+    calibrate_plane_from_aruco,
+    project_pixels_to_plane,
+)
 
 
 def generate_printable_marker(
@@ -601,7 +613,14 @@ def run_video_pipeline(args: argparse.Namespace) -> int:
         z_calibrated = z_world - z_floor_raw + body_half_h
 
         prof = detect_bounce_apexes(t_track, z_calibrated)
-        est = estimate_vertical_restitution(t_track, z_calibrated)
+        est = estimate_vertical_restitution(
+            t_track, z_calibrated, estimate_drag=bool(getattr(args, "estimate_drag", False))
+        )
+        mj_density = 0.0
+        if est.drag_coeff_m_inv > 0.0 and args.geom == "sphere":
+            mj_density = drag_coeff_to_mujoco_density(
+                est.drag_coeff_m_inv, inertia.mass_kg, float(size[0])
+            )
         spec = MJCFBodySpec(
             name=name,
             geom_type=args.geom,
@@ -611,6 +630,7 @@ def run_video_pipeline(args: argparse.Namespace) -> int:
             solref=est.solref,
             initial_pos=(0.0, 0.0, float(prof.h0_m)),
             timestep=1.0 / 12000.0,
+            density=mj_density,
         )
         write_mjcf(spec, output_path=xml_path)
         overlay = verify_sim_vs_real(
@@ -622,16 +642,101 @@ def run_video_pipeline(args: argparse.Namespace) -> int:
             initial_vel=(0.0, 0.0, float(prof.v0_mps)),
         )
         hud_lines = [
-            f"mode=drop | e={est.restitution:.3f} | bounces={est.n_bounces}",
+            f"mode=drop | e={est.restitution:.3f} | bounces={est.n_bounces} | k_d={est.drag_coeff_m_inv:.3f}/m",
             f"solref=({est.solref[0]:.4f}, {est.solref[1]:.3f}) | Sim-vs-Real RMSE={overlay.rmse_m * 1e3:.1f} mm",
         ]
         report.update(
             {
                 "restitution": est.restitution,
+                "drag_coeff_m_inv": est.drag_coeff_m_inv,
+                "mujoco_density": mj_density,
                 "solref": list(est.solref),
                 "n_bounces": est.n_bounces,
                 "apex_z_m": list(est.apex_z_m),
                 "sim_vs_real_rmse_m": overlay.rmse_m,
+            }
+        )
+
+    elif args.mode == "flat-slide":
+        plane_calib: FloorPlaneCalibration | None = None
+        plane_aruco_mm = getattr(args, "plane_aruco_mm", None)
+        if plane_aruco_mm is not None:
+            h0, w0 = frames[0].shape[:2]
+            intrinsics = approximate_intrinsics(w0, h0, hfov_deg=float(getattr(args, "hfov_deg", 65.0)))
+            plane_calib = calibrate_plane_from_aruco(frames[0], float(plane_aruco_mm) / 1000.0, intrinsics)
+        if plane_calib is not None:
+            uv_arr = np.array([tracked_uv[int(i)] for i in frame_indices], dtype=np.float64)
+            xy_plane = project_pixels_to_plane(uv_arr, plane_calib)
+            x_plane, y_plane = xy_plane[:, 0], xy_plane[:, 1]
+        else:
+            x_plane, y_plane = x_world, z_world
+
+        xy_plane_2d = np.column_stack([x_plane, y_plane])
+        f_flat = estimate_flat_surface_friction(t_track, xy_plane_2d)
+        diag = diagnose_planar_motion(t_track, xy_plane_2d)
+        spec = MJCFBodySpec(
+            name=name,
+            geom_type=args.geom,
+            size=size,
+            mass=inertia.mass_kg,
+            diaginertia=inertia.diaginertia_kgm2,
+            friction=(f_flat.mu_kinetic, 0.005, 0.0001),
+            initial_pos=(0.0, 0.0, float(size[-1])),
+            cone="elliptic",
+        )
+        write_mjcf(spec, output_path=xml_path)
+        hud_lines = [
+            f"mode=flat-slide | mu_k={f_flat.mu_kinetic:.3f} +/- {diag.mu_kinetic_std:.3f} | {diag.mode}",
+            f"fit RMSE={f_flat.fit_rmse_m * 1e3:.2f} mm | 3D plane={'YES' if plane_calib is not None else 'NO'}",
+        ]
+        report.update(
+            {
+                "mu_kinetic": f_flat.mu_kinetic,
+                "mu_kinetic_std": diag.mu_kinetic_std,
+                "contact_mode": diag.mode,
+                "fit_rmse_m": f_flat.fit_rmse_m,
+                "plane_calibrated": plane_calib is not None,
+            }
+        )
+
+    elif args.mode == "oblique":
+        z_floor_raw = float(np.percentile(z_world, 5))
+        body_half_h = float(size[0] if args.geom == "sphere" else size[-1])
+        z_calibrated = z_world - z_floor_raw + body_half_h
+        ob = estimate_oblique_contact(
+            t_track,
+            x_world,
+            z_calibrated,
+            radius_m=float(size[0]),
+            mass_kg=inertia.mass_kg,
+            estimate_drag=bool(getattr(args, "estimate_drag", False)),
+        )
+        spec = MJCFBodySpec(
+            name=name,
+            geom_type=args.geom,
+            size=size,
+            mass=inertia.mass_kg,
+            diaginertia=inertia.diaginertia_kgm2,
+            solref=ob.solref,
+            friction=ob.mjcf_friction,
+            condim=6,
+            cone="elliptic",
+            initial_pos=(0.0, 0.0, float(z_calibrated[0])),
+            timestep=1.0 / 2400.0,
+        )
+        write_mjcf(spec, output_path=xml_path)
+        hud_lines = [
+            f"mode=oblique | e={ob.restitution:.3f} | mu_slide={ob.sliding_friction:.3f} | mu_roll={ob.rolling_friction:.4f}",
+            f"solref=({ob.solref[0]:.4f}, {ob.solref[1]:.3f}) | RMSE x={ob.fit_rmse_x_m * 1e3:.1f} z={ob.fit_rmse_z_m * 1e3:.1f} mm",
+        ]
+        report.update(
+            {
+                "restitution": ob.restitution,
+                "sliding_friction": ob.sliding_friction,
+                "rolling_friction": ob.rolling_friction,
+                "solref": list(ob.solref),
+                "fit_rmse_x_m": ob.fit_rmse_x_m,
+                "fit_rmse_z_m": ob.fit_rmse_z_m,
             }
         )
 
@@ -773,7 +878,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_r = sub.add_parser("run", help="Profile a real phone video and export MJCF + debug visuals")
     p_r.add_argument("video", help="Path to phone video (.mp4, .mov, .avi)")
-    p_r.add_argument("--mode", choices=["drop", "ramp"], required=True, help="Experiment type")
+    p_r.add_argument(
+        "--mode",
+        choices=["drop", "ramp", "flat-slide", "oblique"],
+        required=True,
+        help="Experiment type",
+    )
+    p_r.add_argument(
+        "--estimate-drag",
+        action="store_true",
+        help="Enable BIC quadratic aerodynamic drag estimation (drop mode) and export MuJoCo density",
+    )
+    p_r.add_argument(
+        "--plane-aruco-mm",
+        type=float,
+        default=None,
+        help="3D floor/tabletop plane calibration from flat ArUco marker (side length in mm, flat-slide mode)",
+    )
+    p_r.add_argument("--hfov-deg", type=float, default=65.0, help="Camera horizontal FOV in degrees for 3D plane calibration")
     p_r.add_argument("--marker-size-m", type=float, default=0.08, help="Printed ArUco width in meters (default: 0.08)")
     p_r.add_argument("--marker-id", type=int, default=None, help="Specific ArUco marker ID to track")
     p_r.add_argument("--ppm", type=float, default=None, help="Manual pixels-per-meter override (skips ArUco scale)")

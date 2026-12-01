@@ -17,6 +17,13 @@ dependencies = [
     "pytest>=7.4",
 ]
 
+[project.scripts]
+physics-profile = "profile_video:main"
+physics-live = "live_webcam:main"
+
+[tool.setuptools]
+py-modules = ["profile_video", "live_webcam"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["tracker*", "physics*", "export*"]
