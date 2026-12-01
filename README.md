@@ -48,6 +48,11 @@ which automatically hedges toward short-horizon, low-$e$ impacts before bounce w
 ### 6. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
 Computes exact mass, CoM, and principal diagonal inertia tensors for primitives (`box`, `cylinder`, `sphere`), arbitrary 3D point-mass clouds (central tensor + `eigvalsh`), multi-point static balance tests, and nonlinear large-angle compound-pendulum swings (RK4 + Steiner's theorem). Every `InertiaEstimate` enforces $m > 0$, $I_i > 0$, and the rigid-body triangle inequalities ($I_i + I_j \ge I_k$).
 
+### 7. Illumination-Invariant Tracking, Contact-Mode Diagnostics & Posterior DR (`tracker/motion_track.py`, `physics/diagnostics.py`, `physics/posterior_dr.py`)
+- **Shadow/sunbeam-invariant tracking (`track_frames_illumination_invariant`):** Seeds from Horprasert brightness/chromaticity shadow-suppressed foreground detection and tracks bidirectionally via multi-channel zero-mean Normalized Cross-Correlation (`TM_CCOEFF_NORMED`, mathematically invariant to affine illumination changes $I' = \alpha I + \beta$), cutting sunlit glossy-tabletop tracking error by `4.5×` (`27.1 mm` → `5.2 mm`) and achieving `0.29–0.47 mm` RMSE on matte/shaded tabletop slides.
+- **Automatic contact-mode & residual diagnostics (`diagnose_planar_motion`):** Computes exact Gauss-Newton parameter uncertainty $\sigma_{\mu_k}$ from $(J^\top J)^{-1} s^2$ and tests constant Coulomb deceleration vs. time-varying acceleration via BIC—automatically flagging rolling bodies (`rolling_or_low_friction`) and non-Coulomb residual dynamics (`non_coulomb_residual`, e.g., internal liquid slosh in a half-full water bottle) with inflated uncertainty.
+- **Calibrated BayesSim-style posterior DR (`fit_planar_posterior_dr`):** Fuses repeated observations into deterministic truncated-Gaussian posteriors (`sample_envs(n, seed)`) directly consumable by MuJoCo / MJX / RL trainers.
+
 ---
 
 ## Measured Benchmarks
@@ -81,6 +86,27 @@ Harsh fair benchmark: 2-DOF actuated catching paddle (`5.5 cm` cup radius, `2.5 
 | **Suite A: Real Golf Ball** (`0.5–1.5 m`) | `0.0%` (`35.9 cm`) | `0.0%` (`8.3 cm`) | `70.0%` (`4.7 cm`) | `100.0%` (`0.85 cm`) | `100.0%` (`0.94 cm`) | **`100.0%` (`1.52 cm`)** |
 | **Suite B: 40 Unseen Materials** ($e \sim \mathcal{U}[0.15, 0.85]$) | `5.0%` (`36.0 cm`) | `15.0%` (`19.4 cm`) | `30.0%` (`17.6 cm`) | `72.5%` (`5.82 cm`) | `72.5%` (`5.84 cm`) | **`95.0%` (`2.59 cm`, `4.1 kHz`)** |
 
+### D. Real Multi-Object Tabletop Matrix & Ping-Pong Air Drag (Tilted Phone Camera, 60 FPS)
+Calibrated from a flat US Letter sheet (`279.4 × 215.9 mm`, `0.47 px` PnP RMSE) with zero ramp, using illumination-invariant NCC tracking + automatic contact-mode diagnostics:
+
+| Real Object (Mass) | Laminate $\mu_k \pm \sigma$ (RMSE) | Tablecloth $\mu_k \pm \sigma$ (RMSE) | Auto-Detected Mode |
+| :--- | ---: | ---: | :--- |
+| **ALP Pouch Tin** (`12 g`) | `0.301 ± 0.001` (**`0.29 mm`**) | `0.580 ± 0.003` (**`0.44 mm`**) | `coulomb_slide` |
+| **Bicycle Cards** (`94 g`) | `0.219 ± 0.009` (`5.19 mm`, sunbeam) | `0.462 ± 0.002` (**`0.45 mm`**) | `coulomb_slide` |
+| **Apple AirPods Case** (`46 g`) | `0.322 ± 0.235` (`5.51 mm`, sunbeam) | `0.426` / `0.486` (**`0.45 mm`**, 2 trials) | `coulomb_slide` (cloth) |
+| **Half-Full Water Bottle** (`216 g`) | `0.141 ± 0.140` (`4.23 mm`) | `0.223` (`1.89 mm`) | **`non_coulomb_residual`** (liquid slosh flagged!) |
+
+- **Real Ping-Pong Ball Air Drag (`63 in = 1.60 m` drop → unseen `0.96 m` OOD holdout):** Quadratic drag cuts 63-inch free-fall RMSE **`5.3×`** (`22.4 mm` → `4.2 mm`) and cuts unseen Drop 2 OOD rollout RMSE from `197.2 mm` (MuJoCo default) and `187.3 mm` (calibrated vacuum) down to **`79.4 mm`** (**`2.48×`** better).
+
+### E. Downstream Policy Training Speedup (`benchmarks/policy_training_dr.py`)
+Non-prehensile MuJoCo pushing-to-target CEM policy search across 4 real calibrated objects (`±2.5 cm` target zone, `100` zero-shot real-physics eval rollouts):
+
+| Training Regime | Zero-Shot Real Transfer | Mean Stopping Error | Rollouts to `≥ 90%` |
+| :--- | ---: | ---: | ---: |
+| MuJoCo Default (`mu = 1.0`, pyramidal) | `0.0%` | `46.28 cm` | never |
+| Fair Wide Blind DR (`mu ~ U[0.15, 0.85]`, L1 loss) | `10.0%` | `11.88 cm` | never |
+| **Ours: `physics-profiler` Calibrated Posterior DR** | **`92.0%`** | **`0.98 cm`** (`12.1×` better) | **`160` rollouts** |
+
 ---
 
 ## Repository Structure
@@ -90,9 +116,11 @@ physics-profiler/
 ├── tracker/
 │   ├── aruco_calib.py        # ArUco DICT_4X4_50 pixel-to-meter scale & ramp tilt theta(t)
 │   ├── plane_calib.py        # 3D floor/tabletop solvePnP pose & monocular ray-plane projection
-│   └── motion_track.py       # Deduplicated median-bg subpixel centroid tracker
+│   └── motion_track.py       # Median-bg + Horprasert shadow-free zero-mean NCC tracker
 ├── physics/
 │   ├── friction.py           # Rotating-frame ramp & flat-table push/flick Coulomb friction
+│   ├── diagnostics.py        # Contact-mode classifier (slide/roll/non-Coulomb slosh) & Jacobian std
+│   ├── posterior_dr.py       # BayesSim-style calibrated posterior DR exporter for MuJoCo / RL
 │   ├── restitution.py        # Sub-frame apex detection, quadratic drag, unilateral inversion & oracle
 │   ├── oblique.py            # Joint 2D oblique-impact (solref, mu_slide, mu_roll) condim=6 SysID
 │   ├── joint_sysid.py        # Multi-trajectory joint (solref, solimp) SysID
@@ -103,8 +131,9 @@ physics-profiler/
 │   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
 ├── benchmarks/
 │   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
+│   ├── policy_training_dr.py # Downstream pushing policy training: Calibrated Posterior vs. Wide DR
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
-├── tests/                    # 50 unit, recovery, adversarial, 3D plane, drag, oblique & MPC tests
+├── tests/                    # 53 unit, recovery, adversarial, 3D plane, drag, oblique & DR tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
 └── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
 ```
