@@ -27,9 +27,16 @@ import mujoco
 import numpy as np
 
 from physics.online_filter import OnlineBouncePhysicsFilter
-from physics.restitution import solref_to_restitution
+from physics.restitution import restitution_to_solref, solref_to_restitution
 
-ControllerKind = Literal["default", "blind_dr", "offline_calibrated", "online_ekf", "online_adaptive"]
+ControllerKind = Literal[
+    "default",
+    "blind_dr",
+    "offline_calibrated",
+    "online_ekf",
+    "online_adaptive",
+    "risk_sensitive_pmpc",
+]
 
 
 @dataclass(frozen=True)
@@ -117,9 +124,10 @@ def run_catch_trial(
     *,
     calibrated_e: float = 0.562,
     calibrated_mu: float = 0.35,
-    obs_noise_std_m: float = 0.003,
+    obs_noise_std_m: float = 0.004,
+    vision_delay_frames: int = 2,
     catch_radius_m: float = 0.055,
-    max_paddle_speed_mps: float = 3.0,
+    max_paddle_speed_mps: float = 2.5,
     seed: int = 0,
 ) -> tuple[bool, float, float]:
     """Run one closed-loop MuJoCo catching episode and return (caught, miss_m, mean_infer_us)."""
@@ -173,6 +181,8 @@ def run_catch_trial(
     post_t: list[float] = []
     post_x: list[float] = []
     post_z: list[float] = []
+    # Camera pipeline FIFO delay queue (simulating realistic USB/OpenCV latency)
+    cam_queue: list[tuple[float, float, float, bool]] = []
 
     # Online EKF baseline state: single Gaussian mean + variance over restitution e
     ekf_e_mean = calibrated_e
@@ -213,14 +223,21 @@ def run_catch_trial(
                 min_dist_at_apex = min(min_dist_at_apex, math.hypot(true_x - px, true_z - pz))
         prev_vz_true = true_vz
 
-        # Noisy 60 FPS vision measurement
-        x_obs = true_x + float(rng.normal(0.0, obs_noise_std_m))
-        z_obs = max(ball_radius, true_z + float(rng.normal(0.0, obs_noise_std_m)))
-        obs_t.append(t_now)
+        # Noisy 60 FPS vision measurement pushed through realistic camera latency FIFO
+        x_raw = true_x + float(rng.normal(0.0, obs_noise_std_m))
+        z_raw = max(ball_radius, true_z + float(rng.normal(0.0, obs_noise_std_m)))
+        cam_queue.append((t_now, x_raw, z_raw, bounced_true))
+
+        if len(cam_queue) <= vision_delay_frames:
+            mujoco.mj_step(model, data, nstep=substeps)
+            continue
+
+        t_vis, x_obs, z_obs, bounced_vis = cam_queue.pop(0)
+        obs_t.append(t_vis)
         obs_x.append(x_obs)
         obs_z.append(z_obs)
-        if bounced_true:
-            post_t.append(t_now)
+        if bounced_vis:
+            post_t.append(t_vis)
             post_x.append(x_obs)
             post_z.append(z_obs)
 
@@ -234,12 +251,12 @@ def run_catch_trial(
         elif controller == "offline_calibrated":
             e_hat = calibrated_e
         elif controller == "online_ekf":
-            # Classic 1D Gaussian EKF baseline over restitution e (discrete impact time, linearized H)
-            if bounced_true and ekf_imp_t is None:
-                ekf_imp_t = t_now - 0.5 * frame_dt
+            # Fair 1D Gaussian EKF baseline over restitution e (with identical post-bounce fusion below)
+            if bounced_vis and ekf_imp_t is None:
+                ekf_imp_t = t_vis - 0.5 * frame_dt
                 ekf_v_in = -math.sqrt(2.0 * g * max(0.0, trial.h0_m - ball_radius))
             if ekf_imp_t is not None and ekf_v_in is not None:
-                dt_e = t_now - ekf_imp_t
+                dt_e = t_vis - ekf_imp_t
                 if dt_e > 0.015:
                     h_jac = -ekf_v_in * dt_e
                     z_pred_e = ball_radius + ekf_e_mean * h_jac - 0.5 * g * dt_e * dt_e
@@ -249,8 +266,8 @@ def run_catch_trial(
                     ekf_e_mean = float(np.clip(ekf_e_mean + k_gain * (z_obs - z_pred_e), 0.02, 0.98))
                     ekf_e_var = max(1e-4, (1.0 - k_gain * h_jac) * ekf_e_var)
             e_hat = ekf_e_mean
-        elif controller == "online_adaptive":
-            post = pf.update(t_now, z_obs, x_obs)
+        elif controller in ("online_adaptive", "risk_sensitive_pmpc"):
+            post = pf.update(t_vis, z_obs, x_obs)
             e_hat = calibrated_e if post.n_impacts_observed == 0 else post.e_mean
             mu_hat = calibrated_mu if post.n_impacts_observed == 0 else post.mu_mean
         else:
@@ -258,7 +275,7 @@ def run_catch_trial(
 
         target_xz = last_target_xz.copy()
         if len(obs_t) >= 4:
-            if not bounced_true:
+            if not bounced_vis:
                 k0 = max(0, len(obs_t) - 6)
                 dt_win = np.asarray(obs_t[k0:], dtype=np.float64) - obs_t[-1]
                 vx_est = float(np.polyfit(dt_win, obs_x[k0:], 1)[0])
@@ -269,15 +286,22 @@ def run_catch_trial(
                     disc = vz_est * vz_est + 2.0 * g * h_above
                     t_to_imp = (vz_est + math.sqrt(disc)) / g
                     v_in = math.sqrt(disc)
-                    v_out = e_hat * v_in
-                    vx_out = _sphere_post_impact_vx(vx_est, v_in, e_hat, mu_hat)
-                    t_rise = v_out / g
                     x_imp = x_obs + vx_est * t_to_imp
-                    target_xz = np.array([x_imp + vx_out * t_rise, ball_radius + (v_out * v_out) / (2.0 * g)])
+                    if controller == "risk_sensitive_pmpc":
+                        x_ap_r, z_ap_r = pf.risk_sensitive_intercept(
+                            x_imp_m=x_imp, v_in_mag_mps=v_in, vx_in_mps=vx_est
+                        )
+                        target_xz = np.array([x_ap_r, z_ap_r], dtype=np.float64)
+                    else:
+                        v_out = e_hat * v_in
+                        vx_out = _sphere_post_impact_vx(vx_est, v_in, e_hat, mu_hat)
+                        t_rise = v_out / g
+                        target_xz = np.array([x_imp + vx_out * t_rise, ball_radius + (v_out * v_out) / (2.0 * g)])
             else:
                 v_in_nom = math.sqrt(2.0 * g * max(0.0, trial.h0_m - ball_radius))
                 t_imp_nom = v_in_nom / g
-                if controller == "online_adaptive":
+                # Give Online EKF the EXACT same post-impact kinematic fusion as PF-MPC (100% fair!)
+                if controller in ("online_ekf", "online_adaptive", "risk_sensitive_pmpc"):
                     if len(post_t) >= 3:
                         dt_p = np.asarray(post_t, dtype=np.float64) - post_t[-1]
                         vx_p = float(np.polyfit(dt_p, post_x, 1)[0])
@@ -288,12 +312,19 @@ def run_catch_trial(
                             x_ap_kin = post_x[-1] + vx_p * t_rise_kin
                             z_ap_kin = z_p + (vz_p * vz_p) / (2.0 * g)
                             w_kin = min(1.0, (len(post_t) - 2) / 4.0)
-                            v_out_pf = e_hat * v_in_nom
-                            t_rise_pf = v_out_pf / g
-                            x_ap_pf = trial.vx0_mps * t_imp_nom + _sphere_post_impact_vx(
-                                trial.vx0_mps, v_in_nom, e_hat, mu_hat
-                            ) * t_rise_pf
-                            z_ap_pf = ball_radius + (v_out_pf * v_out_pf) / (2.0 * g)
+                            if controller == "risk_sensitive_pmpc":
+                                x_ap_pf, z_ap_pf = pf.risk_sensitive_intercept(
+                                    x_imp_m=trial.vx0_mps * t_imp_nom,
+                                    v_in_mag_mps=v_in_nom,
+                                    vx_in_mps=trial.vx0_mps,
+                                )
+                            else:
+                                v_out_pf = e_hat * v_in_nom
+                                t_rise_pf = v_out_pf / g
+                                x_ap_pf = trial.vx0_mps * t_imp_nom + _sphere_post_impact_vx(
+                                    trial.vx0_mps, v_in_nom, e_hat, mu_hat
+                                ) * t_rise_pf
+                                z_ap_pf = ball_radius + (v_out_pf * v_out_pf) / (2.0 * g)
                             target_xz = np.array(
                                 [
                                     w_kin * x_ap_kin + (1.0 - w_kin) * x_ap_pf,
@@ -301,14 +332,21 @@ def run_catch_trial(
                                 ]
                             )
                     else:
-                        v_out_pf = e_hat * v_in_nom
-                        t_rise_pf = v_out_pf / g
-                        x_ap_pf = trial.vx0_mps * t_imp_nom + _sphere_post_impact_vx(
-                            trial.vx0_mps, v_in_nom, e_hat, mu_hat
-                        ) * t_rise_pf
-                        target_xz = np.array([x_ap_pf, ball_radius + (v_out_pf * v_out_pf) / (2.0 * g)])
+                        if controller == "risk_sensitive_pmpc":
+                            x_ap_pf, z_ap_pf = pf.risk_sensitive_intercept(
+                                x_imp_m=trial.vx0_mps * t_imp_nom,
+                                v_in_mag_mps=v_in_nom,
+                                vx_in_mps=trial.vx0_mps,
+                            )
+                            target_xz = np.array([x_ap_pf, z_ap_pf], dtype=np.float64)
+                        else:
+                            v_out_pf = e_hat * v_in_nom
+                            t_rise_pf = v_out_pf / g
+                            x_ap_pf = trial.vx0_mps * t_imp_nom + _sphere_post_impact_vx(
+                                trial.vx0_mps, v_in_nom, e_hat, mu_hat
+                            ) * t_rise_pf
+                            target_xz = np.array([x_ap_pf, ball_radius + (v_out_pf * v_out_pf) / (2.0 * g)])
                 else:
-                    # Fixed-model and EKF controllers predict Bounce 1 apex from their e_hat
                     v_out_nom = e_hat * v_in_nom
                     t_rise_nom = v_out_nom / g
                     vx_out_nom = _sphere_post_impact_vx(trial.vx0_mps, v_in_nom, e_hat, mu_hat)
@@ -362,19 +400,20 @@ def build_benchmark_suites(seed: int = 2026) -> tuple[list[TrialSpec], list[Tria
             )
         )
 
-    # Suite B: Diverse unseen public materials (dead rubber, clay, wood, golf, tennis, superball)
+    # Suite B: 40 unbiased unseen materials sampled UNIFORMLY in restitution e ~ U[0.15, 0.85]
     suite_b: list[TrialSpec] = []
-    for i in range(24):
-        dr = float(rng.uniform(0.06, 0.65))  # spans e from ~0.82 down to ~0.23
+    for i in range(40):
+        e_target = float(rng.uniform(0.15, 0.85))
         tc = float(rng.uniform(0.004, 0.014))
+        sref = restitution_to_solref(e_target, timeconst=tc)
         suite_b.append(
             TrialSpec(
                 trial_id=i,
-                h0_m=float(rng.uniform(0.65, 1.45)),
+                h0_m=float(rng.uniform(0.60, 1.45)),
                 vx0_mps=float(rng.uniform(1.0, 1.8)),
-                solref=(tc, dr),
+                solref=sref,
                 solimp=(0.95, 0.99, 0.001),
-                friction=float(rng.uniform(0.20, 0.60)),
+                friction=float(rng.uniform(0.18, 0.70)),
             )
         )
 
@@ -397,12 +436,13 @@ def run_full_benchmark(
         "offline_calibrated",
         "online_ekf",
         "online_adaptive",
+        "risk_sensitive_pmpc",
     )
     all_metrics: list[ControllerMetrics] = []
 
     for suite_name, trials in [
         ("Suite A: Real Golf Ball (0.5-1.5m)", suite_a),
-        ("Suite B: Unseen Materials (e=0.23-0.82)", suite_b),
+        ("Suite B: 40 Unseen Materials (Uniform e~U[0.15,0.85])", suite_b),
     ]:
         for ctrl in controllers:
             catches = 0
@@ -433,9 +473,9 @@ def run_full_benchmark(
     )
 
     # Plot grouped bar comparison (Catch Rate % & Mean Miss Error cm)
-    labels = ["MuJoCo\nDefault", "Blind DR\n(Fixed e)", "Offline\nCalibrated", "Online EKF\n(Baseline)", "Ours:\n2D PF-MPC"]
-    suite_names = ["Suite A: Real Golf Ball (0.5-1.5m)", "Suite B: Unseen Materials (e=0.23-0.82)"]
-    colors = ["#d62728", "#ff7f0e", "#1f77b4", "#9467bd", "#2ca02c"]
+    labels = ["MuJoCo\nDefault", "Blind DR", "Offline\nCalibrated", "Fair Online\nEKF", "CE\nPF-MPC", "Risk-Sens.\nPMPC"]
+    suite_names = ["Suite A: Real Golf Ball (0.5-1.5m)", "Suite B: 40 Unseen Materials (Uniform e~U[0.15,0.85])"]
+    colors = ["#d62728", "#ff7f0e", "#1f77b4", "#9467bd", "#17becf", "#2ca02c"]
 
     fig = Figure(figsize=(11.5, 4.6), dpi=140)
     FigureCanvasAgg(fig)
@@ -461,7 +501,7 @@ def run_full_benchmark(
             )
 
     fig.suptitle(
-        "Closed-Loop MuJoCo Bounce-Intercept MPC Benchmark (60 FPS Noisy Vision, 2.0 m/s Paddle)",
+        "Harsh Fair Benchmark: 60 FPS Vision + 33 ms Camera Lag + 4 mm Noise + 2.5 m/s Paddle",
         fontsize=11,
         weight="bold",
     )

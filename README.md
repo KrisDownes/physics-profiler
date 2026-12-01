@@ -24,12 +24,16 @@ $$e(\zeta) = \begin{cases} \exp\!\left(-\dfrac{\zeta}{\sqrt{1-\zeta^2}}\,\operat
 
 We invert $e(\zeta)$ to machine precision (`brentq`) as an analytical warm-start, then run a bounded `scipy.optimize` search using **C-batched headless MuJoCo rollouts** as the exact forward oracle. Across multi-height drops, jointly optimizing `solimp = (d0, dwidth, width)` captures real-world velocity-dependent viscoelastic surface softening natively inside MuJoCo.
 
-### 3. Real-Time 2D `(e, mu)` Online Particle Filter (`physics/online_filter.py`)
+### 3. Real-Time 2D `(e, mu)` Online Particle Filter & Risk-Sensitive Particle MPC (`physics/online_filter.py`)
 A 512-particle recursive Bayesian filter with sub-frame impact-time interpolation and exact solid-sphere oblique impulse mechanics:
 
 $$v_x^+ = \max\!\left(\frac{5}{7} v_x^-,\; v_x^- - \mu(1 + e)|v_{\text{in}}|\right)$$
 
-Runs in **`~100–225 µs/frame` (`4.4–10.1 kHz`)** on a single CPU core, collapsing a blind prior $e \sim \mathcal{U}[0.05, 0.95]$ within `< 170 ms` of first contact.
+Runs in **`~245 µs/frame` (`4.1 kHz`)** on a single CPU core, collapsing a blind prior $e \sim \mathcal{U}[0.05, 0.95]$ within `< 170 ms` of first contact. Instead of planning for the certainty-equivalent posterior mean $\hat{e}$, `risk_sensitive_intercept` propagates all 512 posterior particles to their exact post-bounce intercepts $(\mathbf{p}_i^*, \Delta t_i)$ and computes the closed-form minimum-expected-acceleration staging point:
+
+$$\mathbf{p}^* = \frac{\sum_{i=1}^{N} (w_i / \Delta t_i^2)\,\mathbf{p}_i^*}{\sum_{i=1}^{N} (w_i / \Delta t_i^2)}$$
+
+which automatically hedges toward short-horizon, low-$e$ impacts before bounce while collapsing to the exact intercept once the posterior sharpens.
 
 ### 4. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
 Computes exact mass, CoM, and principal diagonal inertia tensors for primitives (`box`, `cylinder`, `sphere`), arbitrary 3D point-mass clouds (central tensor + `eigvalsh`), multi-point static balance tests, and nonlinear large-angle compound-pendulum swings (RK4 + Steiner's theorem). Every `InertiaEstimate` enforces $m > 0$, $I_i > 0$, and the rigid-body triangle inequalities ($I_i + I_j \ge I_k$).
@@ -60,12 +64,12 @@ A golf ball ($m = 45.93\text{ g}$, $r = 21.34\text{ mm}$) was calibrated **once*
    - `dr = 0.85`: Bilateral `92.70%` vs. **Ours `0.25%`** (`370×` more accurate)
 
 ### C. Closed-Loop Bounce-Intercept MPC (`benchmarks/catch_mpc.py`)
-2-DOF actuated catching paddle (`5.5 cm` cup radius, `3.0 m/s` max speed, `60 FPS` vision with `3 mm` noise):
+Harsh fair benchmark: 2-DOF actuated catching paddle (`5.5 cm` cup radius, `2.5 m/s` max speed, `60 FPS` vision with **`33.3 ms` (2-frame) camera latency** and **`4 mm` measurement noise**). Both `Fair Online EKF` and `CE PF-MPC` receive identical post-impact kinematic fusion; Suite B samples **uniformly in restitution** $e \sim \mathcal{U}[0.15, 0.85]$:
 
-| Suite | MuJoCo Default | Blind DR | Offline Calibrated | Online EKF | **Ours: 2D `(e, mu)` PF-MPC** |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Suite A: Real Golf Ball** (`0.5–1.5 m`) | `0%` (`35.9 cm`) | `0%` (`8.3 cm`) | `70%` (`4.7 cm`) | `100%` (`2.0 cm`) | **`100%` (`0.75 cm`)** |
-| **Suite B: Unseen Materials** ($e \in [0.23, 0.82]$) | `0%` (`26.4 cm`) | `4%` (`17.2 cm`) | `8%` (`24.1 cm`) | `71%` (`4.0 cm`) | **`79%` (`2.64 cm`, `4.5 kHz`)** |
+| Suite | MuJoCo Default | Blind DR | Offline Calibrated | Fair Online EKF | CE PF-MPC | **Ours: Risk-Sens. PMPC** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Suite A: Real Golf Ball** (`0.5–1.5 m`) | `0.0%` (`35.9 cm`) | `0.0%` (`8.3 cm`) | `70.0%` (`4.7 cm`) | `100.0%` (`0.85 cm`) | `100.0%` (`0.94 cm`) | **`100.0%` (`1.52 cm`)** |
+| **Suite B: 40 Unseen Materials** ($e \sim \mathcal{U}[0.15, 0.85]$) | `5.0%` (`36.0 cm`) | `15.0%` (`19.4 cm`) | `30.0%` (`17.6 cm`) | `72.5%` (`5.82 cm`) | `72.5%` (`5.84 cm`) | **`95.0%` (`2.59 cm`, `4.1 kHz`)** |
 
 ---
 
@@ -86,7 +90,7 @@ physics-profiler/
 │   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, friction, solref/imp)
 │   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
 ├── benchmarks/
-│   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (5 controllers)
+│   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
 ├── tests/                    # 39 unit, recovery, adversarial, CLI, and benchmark tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)

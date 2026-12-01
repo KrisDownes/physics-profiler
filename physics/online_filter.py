@@ -112,6 +112,51 @@ class OnlineBouncePhysicsFilter:
             )
             self._log_w.fill(-math.log(n))
 
+    def particle_ensemble(
+        self,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """Return current normalized ``(weights, e_particles, mu_particles)`` belief cloud."""
+        return self._weights(), self._e_particles.copy(), self._mu_particles.copy()
+
+    def risk_sensitive_intercept(
+        self,
+        *,
+        x_imp_m: float,
+        v_in_mag_mps: float,
+        vx_in_mps: float,
+        min_dt_s: float = 0.04,
+    ) -> tuple[float, float]:
+        """Compute closed-form reachability-optimal Particle MPC (PMPC) intercept target ``(x*, z*)``.
+
+        Minimizes expected squared required actuator speed across the full weighted particle cloud:
+            J(p) = sum_i w_i * ||p_i* - p||^2 / max(dt_i, min_dt)^2
+        whose exact analytical minimum is the inverse-time-squared weighted centroid:
+            p* = sum_i (w_i / dt_i^2) * p_i* / sum_i (w_i / dt_i^2).
+
+        Naturally biases pre-impact anticipation toward urgent low-restitution bounces (short dt_i)
+        while remaining reachable for high-restitution bounces (long dt_i), then collapses onto the
+        exact post-impact apex as particle weights concentrate.
+        """
+        w = self._weights()
+        v_out = self._e_particles * abs(v_in_mag_mps)
+        dt_rise = np.maximum(v_out / self._g, min_dt_s)
+
+        sign = 1.0 if vx_in_mps >= 0.0 else -1.0
+        vx_abs = abs(vx_in_mps)
+        vx_post = sign * np.maximum(
+            (5.0 / 7.0) * vx_abs,
+            vx_abs - self._mu_particles * (1.0 + self._e_particles) * abs(v_in_mag_mps),
+        )
+
+        x_ap = x_imp_m + vx_post * (v_out / self._g)
+        z_ap = self._floor_z + (v_out * v_out) / (2.0 * self._g)
+
+        alpha = w / (dt_rise * dt_rise)
+        alpha_sum = float(np.sum(alpha))
+        if alpha_sum <= 0.0:
+            return float(np.sum(w * x_ap)), float(np.sum(w * z_ap))
+        return float(np.sum(alpha * x_ap) / alpha_sum), float(np.sum(alpha * z_ap) / alpha_sum)
+
     def posterior(self, t_s: float) -> OnlinePosterior:
         """Return current posterior mean, std, 90% credible interval, mu, and calibrated solref."""
         w = self._weights()

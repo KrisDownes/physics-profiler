@@ -23,8 +23,12 @@ def test_online_adaptive_mpc_beats_default_on_unseen_materials() -> None:
     onl_catches = sum(
         int(run_catch_trial(t, "online_adaptive", seed=10 + i)[0]) for i, t in enumerate(trials)
     )
+    pmpc_catches = sum(
+        int(run_catch_trial(t, "risk_sensitive_pmpc", seed=10 + i)[0]) for i, t in enumerate(trials)
+    )
     assert def_catches == 0
     assert onl_catches >= 2
+    assert pmpc_catches == 3
 
 
 def test_live_webcam_demo_headless_replay_and_recording(tmp_path: Path) -> None:
