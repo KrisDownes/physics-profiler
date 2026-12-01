@@ -48,6 +48,7 @@ def run_live_demo(
     roi: tuple[int, int, int, int] | None = None,
     threshold: int = 25,
     min_area_px: float = 20.0,
+    max_area_px: float = 4000.0,
     fps_override: float | None = None,
     record_path: str | Path | None = None,
     headless: bool = False,
@@ -163,18 +164,21 @@ def run_live_demo(
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
             detected_uv: tuple[float, float] | None = None
-            cands: list[tuple[float, float, float]] = []
+            cands: list[tuple[float, float, float, float]] = []
             for c in contours:
                 area = float(cv2.contourArea(c))
-                if area < min_area_px:
+                if area < min_area_px or area > max_area_px:
                     continue
+                perim = float(cv2.arcLength(c, True))
+                compactness = (4.0 * math.pi * area / (perim * perim)) if perim > 1e-6 else 0.0
                 m = cv2.moments(c)
                 if m["m00"] > 0.0:
-                    cands.append((rx + m["m10"] / m["m00"], ry + m["m01"] / m["m00"], area))
+                    cands.append((rx + m["m10"] / m["m00"], ry + m["m01"] / m["m00"], area, compactness))
 
             if cands:
                 if prev_uv is None:
-                    chosen = max(cands, key=lambda c: c[2])
+                    # Prefer compact small objects (balls/blocks) over large human/arm motion
+                    chosen = max(cands, key=lambda c: c[3])
                 else:
                     pu, pv = prev_uv
                     chosen = min(cands, key=lambda c: (c[0] - pu) ** 2 + (c[1] - pv) ** 2)
@@ -374,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--roi", type=str, default=None, help="Tracking ROI 'x,y,w,h'")
     parser.add_argument("--threshold", type=int, default=25)
     parser.add_argument("--min-area", type=float, default=20.0)
+    parser.add_argument("--max-area", type=float, default=4000.0, help="Reject large blobs (e.g. human body/arms)")
     parser.add_argument("--fps", type=float, default=None)
     parser.add_argument("--start-s", type=float, default=0.0)
     parser.add_argument("--end-s", type=float, default=None)
@@ -393,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         roi=_parse_roi(args.roi),
         threshold=args.threshold,
         min_area_px=args.min_area,
+        max_area_px=args.max_area,
         fps_override=args.fps,
         record_path=args.record,
         headless=args.headless,
