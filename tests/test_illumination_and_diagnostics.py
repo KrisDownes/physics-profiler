@@ -149,3 +149,81 @@ def test_posterior_dr_fuses_trials_and_accelerates_policy_transfer() -> None:
     assert res_cal.final_success_rate > res_wide.final_success_rate + 0.50
     assert res_cal.final_mean_err_cm < 0.25 * res_wide.final_mean_err_cm
 
+
+def test_auto_hfov_plane_calibration_and_trial_segmentation() -> None:
+    from tests.test_plane_calib_and_flat_friction import _look_at_extrinsics, _project_world_pts
+    from tracker.motion_track import segment_motion_trials
+    from tracker.plane_calib import approximate_intrinsics, calibrate_plane_auto_hfov
+
+    # 1. Recover unknown camera HFOV (62 deg) + 3D pose from a tilted US Letter rectangle
+    w, h = 1080, 1920
+    true_hfov = 62.0
+    intr = approximate_intrinsics(w, h, hfov_deg=true_hfov)
+    cam_pos = np.array([-0.03, -0.55, 0.26], dtype=np.float64)
+    R_cw, t_cw = _look_at_extrinsics(cam_pos, np.array([0.0, 0.0, 0.0]))
+    w_xy = np.array([[-0.1397, 0.10795], [0.1397, 0.10795], [0.1397, -0.10795], [-0.1397, -0.10795]])
+    uv = _project_world_pts(np.column_stack([w_xy, np.zeros(4)]), R_cw, t_cw, intr)
+
+    cal, hfov_est = calibrate_plane_auto_hfov(uv, w_xy, w, h)
+    assert abs(hfov_est - true_hfov) < 0.5
+    assert cal.reproj_rmse_px < 0.1
+    assert float(np.linalg.norm(cal.cam_pos_world - cam_pos)) < 0.01
+
+    # 2. Automatic multi-trial segmentation splits 2 separate motion bursts cleanly
+    fps = 60.0
+    bg = np.full((120, 200), 100, dtype=np.uint8)
+    frames: list[np.ndarray] = []
+    for k in range(180):
+        fr = bg.copy()
+        if 15 <= k <= 45:
+            x = 20 + (k - 15) * 4
+            fr[50:75, x : x + 22] = 230
+        elif 115 <= k <= 145:
+            x = 20 + (k - 115) * 4
+            fr[50:75, x : x + 22] = 230
+        frames.append(fr)
+    trials = segment_motion_trials(frames, fps=fps)
+    assert len(trials) == 2
+    assert trials[0][0] <= 15 and trials[0][1] >= 45
+    assert trials[1][0] <= 115 and trials[1][1] >= 145
+
+
+def test_online_filter_rejects_glare_outliers_and_latency_floors_pmpc() -> None:
+    from physics.online_filter import OnlineBouncePhysicsFilter
+
+    pf = OnlineBouncePhysicsFilter(floor_z_m=0.02, obs_noise_std_m=0.004, seed=42)
+    g = 9.81
+    fps = 60.0
+    e_true = 0.65
+    h0 = 1.0
+    t_imp = float(np.sqrt(2.0 * (h0 - 0.02) / g))
+    v_in = g * t_imp
+    v_out = e_true * v_in
+
+    for f in range(55):
+        t = f / fps
+        if t <= t_imp:
+            z = h0 - 0.5 * g * t * t
+        else:
+            dt = t - t_imp
+            z = max(0.02, 0.02 + v_out * dt - 0.5 * g * dt * dt)
+        x = 1.2 * t
+        # Inject 3 giant 18 cm glare teleports mid-flight
+        if f in (8, 16, 36):
+            z += 0.18
+            x -= 0.18
+        post = pf.update(t, z, x)
+
+    assert pf.n_outliers_rejected >= 3
+    assert post.n_impacts_observed >= 1
+    assert abs(post.e_mean - e_true) < 0.08
+
+    # Latency-floored PMPC stages higher (less extreme floor bias) under high reaction delay
+    _, z_fast = pf.risk_sensitive_intercept(x_imp_m=0.5, v_in_mag_mps=4.5, vx_in_mps=1.5, reaction_delay_s=0.02)
+    pf_blind = OnlineBouncePhysicsFilter(floor_z_m=0.02, seed=42)
+    _, z_low_lag = pf_blind.risk_sensitive_intercept(x_imp_m=0.5, v_in_mag_mps=4.5, vx_in_mps=1.5, reaction_delay_s=0.02)
+    _, z_hi_lag = pf_blind.risk_sensitive_intercept(x_imp_m=0.5, v_in_mag_mps=4.5, vx_in_mps=1.5, reaction_delay_s=0.10)
+    assert z_hi_lag > z_low_lag
+    assert z_fast > 0.02
+
+

@@ -84,6 +84,60 @@ class OnlineBouncePhysicsFilter:
         self._vx_in_last: float | None = None
         self._x_imp_last: float | None = None
         self._n_impacts: int = 0
+        self._n_outliers_rejected: int = 0
+        self._consec_rejects: int = 0
+
+    @property
+    def n_outliers_rejected(self) -> int:
+        """Number of glare/reflection outlier frames rejected by kinematic innovation gating."""
+        return self._n_outliers_rejected
+
+    def _is_kinematic_outlier(
+        self, t_s: float, z_obs_m: float, x_obs_m: float | None
+    ) -> bool:
+        """Reject isolated single-frame glare/tracker teleports using robust velocity gating.
+
+        Uses median velocity over the last 3-5 accepted frames and automatically releases the
+        gate after 2 consecutive rejections so an outlier on frame 0/1 can never lock out
+        subsequent valid observations.
+        """
+        if len(self._t_buf) < 4 or self._consec_rejects >= 2:
+            return False
+        dt_now = t_s - self._t_buf[-1]
+        if dt_now <= 1e-5 or dt_now > 0.20:
+            return False
+
+        k0 = max(0, len(self._t_buf) - 5)
+        t_win = np.asarray(self._t_buf[k0:], dtype=np.float64)
+        z_win = np.asarray(self._z_buf[k0:], dtype=np.float64)
+        dt_steps = np.diff(t_win)
+        if np.any(dt_steps <= 1e-5):
+            return False
+
+        # Horizontal continuity (median velocity immune to single noisy sample)
+        if x_obs_m is not None and len(self._x_buf) == len(self._t_buf):
+            x_win = np.asarray(self._x_buf[k0:], dtype=np.float64)
+            vx_med = float(np.median(np.diff(x_win) / dt_steps))
+            x_pred = float(x_win[-1]) + vx_med * dt_now
+            near_floor = float(z_win[-1]) <= self._floor_z + 0.14 or z_obs_m <= self._floor_z + 0.14
+            x_gate = (0.14 if near_floor else 0.065) + 6.0 * self._sigma_obs + 1.5 * dt_now
+            if abs(x_obs_m - x_pred) > x_gate:
+                return True
+
+        # Vertical continuity (gravity-compensated median velocity; allow bounce near floor)
+        vz_steps = np.diff(z_win) / dt_steps
+        vz_med = float(np.median(vz_steps))
+        z_pred = float(z_win[-1]) + vz_med * dt_now - 0.5 * self._g * dt_now * dt_now
+        near_floor = float(z_win[-1]) <= self._floor_z + 0.14 or z_obs_m <= self._floor_z + 0.14
+        if not near_floor:
+            z_gate = 0.07 + 6.0 * self._sigma_obs + 2.5 * dt_now
+            if abs(z_obs_m - z_pred) > z_gate:
+                return True
+        else:
+            z_max_bounce = self._floor_z + max(abs(vz_med), 6.0) * dt_now + 0.09
+            if z_obs_m > z_max_bounce:
+                return True
+        return False
 
     def _weights(self) -> NDArray[np.float64]:
         lw = self._log_w - float(np.max(self._log_w))
@@ -125,21 +179,22 @@ class OnlineBouncePhysicsFilter:
         v_in_mag_mps: float,
         vx_in_mps: float,
         min_dt_s: float = 0.04,
+        reaction_delay_s: float = 0.0,
     ) -> tuple[float, float]:
         """Compute closed-form reachability-optimal Particle MPC (PMPC) intercept target ``(x*, z*)``.
 
         Minimizes expected squared required actuator speed across the full weighted particle cloud:
-            J(p) = sum_i w_i * ||p_i* - p||^2 / max(dt_i, min_dt)^2
+            J(p) = sum_i w_i * ||p_i* - p||^2 / max(t_rise_i, dt_floor)^2
         whose exact analytical minimum is the inverse-time-squared weighted centroid:
-            p* = sum_i (w_i / dt_i^2) * p_i* / sum_i (w_i / dt_i^2).
-
-        Naturally biases pre-impact anticipation toward urgent low-restitution bounces (short dt_i)
-        while remaining reachable for high-restitution bounces (long dt_i), then collapses onto the
-        exact post-impact apex as particle weights concentrate.
+            p* = sum_i (w_i / dt_i^2) * p_i* / sum_i (w_i / dt_i^2),
+        with ``dt_floor = max(min_dt_s, reaction_delay_s)`` preventing over-weighting of
+        sub-latency impacts that are already faster than the camera/detection pipeline.
         """
         w = self._weights()
         v_out = self._e_particles * abs(v_in_mag_mps)
-        dt_rise = np.maximum(v_out / self._g, min_dt_s)
+        t_rise = v_out / self._g
+        dt_floor = max(min_dt_s, reaction_delay_s)
+        dt_rise = np.maximum(t_rise, dt_floor)
 
         sign = 1.0 if vx_in_mps >= 0.0 else -1.0
         vx_abs = abs(vx_in_mps)
@@ -148,7 +203,7 @@ class OnlineBouncePhysicsFilter:
             vx_abs - self._mu_particles * (1.0 + self._e_particles) * abs(v_in_mag_mps),
         )
 
-        x_ap = x_imp_m + vx_post * (v_out / self._g)
+        x_ap = x_imp_m + vx_post * t_rise
         z_ap = self._floor_z + (v_out * v_out) / (2.0 * self._g)
 
         alpha = w / (dt_rise * dt_rise)
@@ -190,6 +245,12 @@ class OnlineBouncePhysicsFilter:
         x_obs_m: float | None = None,
     ) -> OnlinePosterior:
         """Ingest one streaming measurement (t_s, z_obs_m[, x_obs_m]) and update posterior."""
+        if self._is_kinematic_outlier(float(t_s), float(z_obs_m), x_obs_m):
+            self._n_outliers_rejected += 1
+            self._consec_rejects += 1
+            return self.posterior(float(t_s))
+        self._consec_rejects = 0
+
         self._t_buf.append(float(t_s))
         self._z_buf.append(float(z_obs_m))
         if x_obs_m is not None:
@@ -236,14 +297,16 @@ class OnlineBouncePhysicsFilter:
                             self._vx_in_last = vx_in
                             self._x_imp_last = x_at_prev1 + vx_in * dt_shift
 
-        # Update particle weights from post-impact ballistic observations
+        # Update particle weights from post-impact ballistic observations (heavy-tailed Huber likelihood)
         if self._v_in_last is not None and float(t_s) > self._last_impact_t:
             dt_since = float(t_s) - self._last_impact_t
             if 0.012 <= dt_since <= 0.65 and float(z_obs_m) > self._floor_z + 0.012:
                 v_out_p = -self._e_particles * self._v_in_last
                 z_pred = self._floor_z + v_out_p * dt_since - 0.5 * self._g * dt_since * dt_since
                 eff_sigma = max(0.014, 2.5 * self._sigma_obs)
-                self._log_w += -0.5 * ((float(z_obs_m) - z_pred) / eff_sigma) ** 2
+                rz = np.abs(float(z_obs_m) - z_pred) / eff_sigma
+                huber_d = 3.0
+                self._log_w += -np.where(rz <= huber_d, 0.5 * rz * rz, huber_d * (rz - 0.5 * huber_d))
 
                 # Optional 2D tangential impulse update for mu (exact solid-sphere rolling/slip law)
                 if (
@@ -259,7 +322,8 @@ class OnlineBouncePhysicsFilter:
                         vx_abs - self._mu_particles * (1.0 + self._e_particles) * abs(self._v_in_last),
                     )
                     x_pred = self._x_imp_last + vx_post_p * dt_since
-                    self._log_w += -0.5 * ((float(x_obs_m) - x_pred) / (eff_sigma * 1.5)) ** 2
+                    rx = np.abs(float(x_obs_m) - x_pred) / (eff_sigma * 1.5)
+                    self._log_w += -np.where(rx <= huber_d, 0.5 * rx * rx, huber_d * (rx - 0.5 * huber_d))
 
                 self._resample_if_needed()
 

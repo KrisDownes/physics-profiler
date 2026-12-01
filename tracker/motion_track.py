@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -90,6 +91,65 @@ def _shadow_free_foreground_mask(
     return cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((11, 11), dtype=np.uint8))
 
 
+def segment_motion_trials(
+    frames: Sequence[NDArray[np.uint8]],
+    fps: float,
+    *,
+    roi_xywh: tuple[int, int, int, int] | None = None,
+    motion_pixel_thresh: int = 18,
+    active_frac_thresh: float = 0.0008,
+    min_trial_s: float = 0.35,
+    min_quiet_gap_s: float = 0.60,
+    pad_s: float = 0.25,
+) -> list[tuple[int, int]]:
+    """Automatically split a continuous video into individual ``(start_idx, end_idx)`` motion trials.
+
+    Detects active motion episodes separated by quiet rest gaps (e.g., when a user films
+    multiple slides or drops in one recording without stopping the camera).
+    """
+    if len(frames) < 6:
+        return [(0, len(frames))]
+    full_h, full_w = frames[0].shape[:2]
+    if roi_xywh is not None:
+        rx, ry, rw, rh = roi_xywh
+        rx0, ry0 = max(0, int(rx)), max(0, int(ry))
+        rx1, ry1 = min(full_w, rx0 + int(rw)), min(full_h, ry0 + int(rh))
+        grays = [_to_gray(f[ry0:ry1, rx0:rx1]) for f in frames]
+    else:
+        grays = [_to_gray(f) for f in frames]
+
+    stride = max(1, int(round(fps / 30.0)))
+    active = np.zeros(len(grays), dtype=bool)
+    for i in range(stride, len(grays)):
+        diff = cv2.absdiff(grays[i], grays[i - stride])
+        if float(np.mean(diff > motion_pixel_thresh)) >= active_frac_thresh:
+            active[i] = True
+
+    min_gap = max(3, int(round(min_quiet_gap_s * fps)))
+    min_len = max(6, int(round(min_trial_s * fps)))
+    pad = max(2, int(round(pad_s * fps)))
+
+    # Merge short quiet gaps within a single trial
+    idx_on = np.where(active)[0]
+    if len(idx_on) == 0:
+        return [(0, len(frames))]
+
+    episodes: list[tuple[int, int]] = []
+    ep_start = int(idx_on[0])
+    ep_prev = ep_start
+    for k in idx_on[1:]:
+        ki = int(k)
+        if ki - ep_prev > min_gap:
+            if ep_prev - ep_start >= min_len:
+                episodes.append((max(0, ep_start - pad), min(len(frames), ep_prev + pad + 1)))
+            ep_start = ki
+        ep_prev = ki
+    if ep_prev - ep_start >= min_len:
+        episodes.append((max(0, ep_start - pad), min(len(frames), ep_prev + pad + 1)))
+
+    return episodes if episodes else [(0, len(frames))]
+
+
 def track_frames_illumination_invariant(
     frames: Sequence[NDArray[np.uint8]],
     fps: float,
@@ -107,8 +167,9 @@ def track_frames_illumination_invariant(
     """Track an object robustly across shadows and specular sunbeams using zero-mean NCC.
 
     Initializes either from ``(init_frame_idx, init_bbox_xywh)`` or automatically via
-    Horprasert shadow-suppressed foreground + motion detection, then tracks forward and
-    backward with multi-channel ``TM_CCOEFF_NORMED`` (invariant to affine illumination
+    Horprasert shadow-suppressed foreground + motion detection with a 3-frame displacement
+    verification check (preventing lock onto static background patches), then tracks forward
+    and backward with multi-channel ``TM_CCOEFF_NORMED`` (invariant to affine illumination
     changes ``I' = a * I + b``) and sub-pixel quadratic peak interpolation.
     """
     if len(frames) < 3:
@@ -132,20 +193,40 @@ def track_frames_illumination_invariant(
     is_color = work_frames[0].ndim == 3
     grays = [_to_gray(f) for f in work_frames]
 
+    def _ncc_score(roi_f: NDArray[np.float32], tmpl_f: NDArray[np.float32]) -> NDArray[np.float32]:
+        if is_color:
+            return (
+                cv2.matchTemplate(roi_f[:, :, 0], tmpl_f[:, :, 0], cv2.TM_CCOEFF_NORMED)
+                + cv2.matchTemplate(roi_f[:, :, 1], tmpl_f[:, :, 1], cv2.TM_CCOEFF_NORMED)
+                + cv2.matchTemplate(roi_f[:, :, 2], tmpl_f[:, :, 2], cv2.TM_CCOEFF_NORMED)
+            ) / 3.0
+        return cv2.matchTemplate(roi_f, tmpl_f, cv2.TM_CCOEFF_NORMED)
+
     if init_bbox_xywh is not None:
         bx, by, bw, bh = init_bbox_xywh
         bx -= rx0
         by -= ry0
         seed_idx = 0 if init_frame_idx is None else int(np.clip(init_frame_idx, 0, len(work_frames) - 1))
     else:
-        bg = work_frames[0]
-        seed_idx = -1
-        bx = by = bw = bh = 0
-        for idx in range(2, len(work_frames) - 2):
+        # Build deduplicated temporal median background so objects present at frame 0 work cleanly
+        distinct: list[int] = [0]
+        for i in range(1, len(grays)):
+            if float(np.mean(cv2.absdiff(grays[i], grays[distinct[-1]]))) > 0.4:
+                distinct.append(i)
+        if len(distinct) < 3:
+            distinct = list(range(len(grays)))
+        pick = np.linspace(0, len(distinct) - 1, min(len(distinct), 21), dtype=int)
+        bg = np.median(
+            np.stack([work_frames[distinct[int(i)]] for i in pick], axis=0), axis=0
+        ).astype(np.uint8)
+
+        # Collect top moving detached foreground candidates across the clip and verify real NCC motion
+        seed_pool: list[tuple[float, int, int, int, int, int]] = []
+        step_scan = max(1, len(work_frames) // 60)
+        for idx in range(2, len(work_frames) - 4, step_scan):
             fg = _shadow_free_foreground_mask(work_frames[idx], bg)
             mot = cv2.absdiff(grays[idx], grays[max(0, idx - 2)])
             contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cands: list[tuple[float, int, int, int, int]] = []
             for cnt in contours:
                 area = float(cv2.contourArea(cnt))
                 if area < min_area_px:
@@ -154,15 +235,45 @@ def track_frames_illumination_invariant(
                 if x_c < border_margin_px:
                     continue
                 m_score = float(np.mean(mot[y_c : y_c + h_c, x_c : x_c + w_c]))
-                if m_score < 5.0:
+                if m_score < 6.0:
                     continue
-                cands.append((area * m_score, x_c, y_c, w_c, h_c))
-            if cands:
-                _, bx, by, bw, bh = max(cands, key=lambda v: v[0])
-                seed_idx = idx
+                # Prefer strong motion and objects away from the left hand-entry edge
+                seed_pool.append((area * (m_score**1.5), idx, x_c, y_c, w_c, h_c))
+
+        seed_pool.sort(key=lambda v: v[0], reverse=True)
+        seed_idx = -1
+        bx = by = bw = bh = 0
+        fallback_cand = seed_pool[0] if seed_pool else None
+
+        # Verify candidate patch actually moves >= 6 px over 3 frames (rejects static background ghosts!)
+        for _, idx_c, x_c, y_c, w_c, h_c in seed_pool[:24]:
+            pw_c = int(np.clip(w_c + 8, 16, min(140, w_img - 4)))
+            ph_c = int(np.clip(h_c + 8, 16, min(140, h_img - 4)))
+            cx_c = float(x_c) + 0.5 * float(w_c)
+            cy_c = float(y_c) + 0.5 * float(h_c)
+            px0 = int(np.clip(round(cx_c - 0.5 * pw_c), 0, max(0, w_img - pw_c)))
+            py0 = int(np.clip(round(cy_c - 0.5 * ph_c), 0, max(0, h_img - ph_c)))
+            tmpl_c = work_frames[idx_c][py0 : py0 + ph_c, px0 : px0 + pw_c].astype(np.float32)
+
+            check_idx = min(len(work_frames) - 1, idx_c + 3)
+            sx0 = max(0, px0 - search_radius_px)
+            sy0 = max(0, py0 - search_radius_px)
+            sx1 = min(w_img, px0 + pw_c + search_radius_px)
+            sy1 = min(h_img, py0 + ph_c + search_radius_px)
+            if sx1 - sx0 <= pw_c + 2 or sy1 - sy0 <= ph_c + 2:
+                continue
+            corr_c = _ncc_score(work_frames[check_idx][sy0:sy1, sx0:sx1].astype(np.float32), tmpl_c)
+            _, mv, _, ml = cv2.minMaxLoc(corr_c)
+            disp_3f = math.hypot((sx0 + ml[0]) - px0, (sy0 + ml[1]) - py0)
+            if float(mv) >= 0.45 and disp_3f >= 6.0:
+                seed_idx, bx, by, bw, bh = idx_c, x_c, y_c, w_c, h_c
                 break
+
         if seed_idx < 0:
-            raise ValueError("Failed to detect a detached moving foreground object for NCC seeding")
+            if fallback_cand is not None:
+                _, seed_idx, bx, by, bw, bh = fallback_cand
+            else:
+                raise ValueError("Failed to detect a detached moving foreground object for NCC seeding")
 
     pad = 4
     pw = int(np.clip(bw + 2 * pad, 16, min(140, w_img - 4)))

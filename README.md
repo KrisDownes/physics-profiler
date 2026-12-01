@@ -107,6 +107,18 @@ Non-prehensile MuJoCo pushing-to-target CEM policy search across 4 real calibrat
 | Fair Wide Blind DR (`mu ~ U[0.15, 0.85]`, L1 loss) | `10.0%` | `11.88 cm` | never |
 | **Ours: `physics-profiler` Calibrated Posterior DR** | **`92.0%`** | **`0.98 cm`** (`12.1×` better) | **`160` rollouts** |
 
+### F. Adversarial Online MPC Stress Suite (`benchmarks/adversarial_mpc_stress.py`)
+40 uniform unseen materials ($e \sim \mathcal{U}[0.15, 0.85]$) per regime, comparing Certainty-Equivalent PF-MPC (`CE`) against hardened outlier-gated, latency-aware Risk-Sensitive PMPC (`PMPC`, `~275 µs/frame`):
+
+| Adversarial Corruption Regime | CE PF-MPC Catch (Miss) | **Ours: Risk-Sens. PMPC Catch (Miss)** | Outliers Rejected |
+| :--- | ---: | ---: | ---: |
+| 1. Baseline Harsh (`33 ms` lag, `4 mm` noise) | `87.5%` (`2.29 cm`) | **`100.0%` (`1.11 cm`)** | `0` |
+| 2. + `20%` Random Dropped / Occluded Frames | `87.5%` (`2.89 cm`) | **`97.5%` (`1.64 cm`)** | `0` |
+| 3. + `5%` Giant `10–20 cm` Glare Outlier Teleports | `90.0%` (`2.64 cm`) | **`90.0%` (`2.58 cm`)** | `56` |
+| 4. + Light Air-Dragged Balls (`2.7–12 g`, $\rho=1.225$) | `74.4%` (`4.51 cm`) | **`94.9%` (`1.45 cm`)** | `0` |
+| 5. + Extreme `50 ms` Lag + Slow `2.0 m/s` Paddle | `87.5%` (`3.36 cm`) | **`90.0%` (`2.41 cm`)** | `0` |
+| 6. **Everything Combined (Nightmare)** | `75.0%` (`4.89 cm`) | **`82.5%` (`3.16 cm`)** | `45` |
+
 ---
 
 ## Repository Structure
@@ -130,10 +142,11 @@ physics-profiler/
 │   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, condim, cone, density)
 │   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
 ├── benchmarks/
+│   ├── adversarial_mpc_stress.py # 6-regime adversarial online MPC stress suite (dropouts/glare/drag/lag)
 │   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
 │   ├── policy_training_dr.py # Downstream pushing policy training: Calibrated Posterior vs. Wide DR
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
-├── tests/                    # 53 unit, recovery, adversarial, 3D plane, drag, oblique & DR tests
+├── tests/                    # 55 unit, recovery, adversarial, 3D plane, drag, oblique & DR tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
 └── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
 ```

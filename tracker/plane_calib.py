@@ -14,6 +14,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+from scipy.optimize import minimize_scalar
 
 from tracker.aruco_calib import _create_detector
 
@@ -153,6 +154,56 @@ def calibrate_plane_from_points(
         reproj_rmse_px=reproj_rmse,
         marker_id=marker_id,
     )
+
+
+def calibrate_plane_auto_hfov(
+    image_points_px: NDArray[np.float64],
+    world_points_xy_m: NDArray[np.float64],
+    width_px: int,
+    height_px: int,
+    *,
+    hfov_bounds_deg: tuple[float, float] = (40.0, 90.0),
+    is_square: bool = False,
+) -> tuple[FloorPlaneCalibration, float]:
+    """Jointly solve unknown camera HFOV and 3D floor-plane pose from a known flat rectangle.
+
+    Eliminates the need for pre-calibrated camera intrinsics when filming with an arbitrary
+    phone or webcam: minimizes PnP reprojection error over ``hfov_deg`` to recover both
+    effective focal length and full 3D camera extrinsics.
+    """
+    lo, hi = float(hfov_bounds_deg[0]), float(hfov_bounds_deg[1])
+    if not (10.0 <= lo < hi <= 150.0):
+        raise ValueError(f"Invalid hfov_bounds_deg={hfov_bounds_deg}")
+
+    def _reproj(hfov: float) -> float:
+        try:
+            cal = calibrate_plane_from_points(
+                image_points_px,
+                world_points_xy_m,
+                approximate_intrinsics(width_px, height_px, hfov_deg=hfov),
+                is_square=is_square,
+            )
+            return cal.reproj_rmse_px
+        except ValueError:
+            return 1e6
+
+    grid = np.linspace(lo, hi, 25)
+    best_g = float(min(grid, key=_reproj))
+    step = (hi - lo) / 24.0
+    opt = minimize_scalar(
+        _reproj,
+        bounds=(max(lo, best_g - 1.5 * step), min(hi, best_g + 1.5 * step)),
+        method="bounded",
+        options={"xatol": 0.05},
+    )
+    hfov_opt = float(opt.x)
+    calib = calibrate_plane_from_points(
+        image_points_px,
+        world_points_xy_m,
+        approximate_intrinsics(width_px, height_px, hfov_deg=hfov_opt),
+        is_square=is_square,
+    )
+    return calib, hfov_opt
 
 
 def calibrate_plane_from_aruco(

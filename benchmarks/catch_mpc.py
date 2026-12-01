@@ -289,7 +289,10 @@ def run_catch_trial(
                     x_imp = x_obs + vx_est * t_to_imp
                     if controller == "risk_sensitive_pmpc":
                         x_ap_r, z_ap_r = pf.risk_sensitive_intercept(
-                            x_imp_m=x_imp, v_in_mag_mps=v_in, vx_in_mps=vx_est
+                            x_imp_m=x_imp,
+                            v_in_mag_mps=v_in,
+                            vx_in_mps=vx_est,
+                            reaction_delay_s=(vision_delay_frames + 2) * frame_dt,
                         )
                         target_xz = np.array([x_ap_r, z_ap_r], dtype=np.float64)
                     else:
