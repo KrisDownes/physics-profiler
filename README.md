@@ -1,0 +1,127 @@
+# physics-profiler
+
+**Monocular Video-to-MuJoCo Contact System Identification & Sub-Millisecond Online Physics Inference.**
+
+`physics-profiler` extracts real-world rigid-body contact parameters—static/kinetic Coulomb friction ($\mu_s, \mu_k$), unilateral contact restitution ($e$), MuJoCo soft-contact solver parameters (`solref`, `solimp`), and principal inertia tensors—from standard 60 FPS phone video, exports calibrated MuJoCo MJCF (`.xml`) assets, and provides a **4.5–10 kHz CPU-only Bayesian particle filter** for real-time closed-loop adaptation.
+
+Built exclusively on **pure Python, NumPy, SciPy, MuJoCo, OpenCV, and Matplotlib**—zero PyTorch/GPU dependencies, deterministic seeds everywhere, strict type annotations, and exact rigid-body mechanics.
+
+---
+
+## Physical Formulation
+
+### 1. Inclined-Plane Friction (`physics/friction.py`)
+Raw second-order finite differencing of noisy 60 FPS pixel centroids amplifies position jitter by $\sim \sqrt{6}\,\sigma_x / \Delta t^2 \approx 17\text{ m/s}^2$ for $\sigma_x = 2\text{ mm}$. Instead, we initialize with Savitzky-Golay filtered derivatives ($\mu_k = \tan\theta - a/(g\cos\theta)$) and refine directly in position space via the exact rotating-frame Newton-Euler ramp equations:
+
+$$N/m = \max\!\bigl(0,\; g\cos\theta - 2\dot{x}\dot{\theta} - x\ddot{\theta}\bigr), \qquad \ddot{x} = g\sin\theta + x\dot{\theta}^2 - \mu_k (N/m)$$
+
+with Huber loss and parsimonious 1-DOF ($\mu_s = \mu_k$) vs. 2-DOF ($\mu_k < \mu_s$) model selection to prevent onset collinearity ($\partial x / \partial t_s = 0$ when $\mu_k = \mu_s$).
+
+### 2. Unilateral Contact Restitution & Joint `(solref, solimp)` SysID (`physics/restitution.py`, `physics/joint_sysid.py`)
+MuJoCo models contact as a **unilateral** ($f_n = -kr - b\dot{r} \ge 0$) spring-damper parameterized by `solref = (timeconst, dampratio)` and depth-dependent impedance `solimp = (d0, dwidth, width)`. Because separation occurs when $f_n = 0$ rather than $r = 0$, the exact zero-gravity restitution law (Schwager & Pöschel, 2007) is:
+
+$$e(\zeta) = \begin{cases} \exp\!\left(-\dfrac{\zeta}{\sqrt{1-\zeta^2}}\,\operatorname{atan2}\!\left(2\zeta\sqrt{1-\zeta^2},\; 2\zeta^2 - 1\right)\right), & 0 < \zeta < 1 \\[6pt] e^{-2} \approx 0.1353, & \zeta = 1 \\[4pt] \exp\!\left(-\dfrac{2\zeta}{\sqrt{\zeta^2-1}}\,\ln\!\left(\zeta + \sqrt{\zeta^2-1}\right)\right), & \zeta > 1 \end{cases}$$
+
+We invert $e(\zeta)$ to machine precision (`brentq`) as an analytical warm-start, then run a bounded `scipy.optimize` search using **C-batched headless MuJoCo rollouts** as the exact forward oracle. Across multi-height drops, jointly optimizing `solimp = (d0, dwidth, width)` captures real-world velocity-dependent viscoelastic surface softening natively inside MuJoCo.
+
+### 3. Real-Time 2D `(e, mu)` Online Particle Filter (`physics/online_filter.py`)
+A 512-particle recursive Bayesian filter with sub-frame impact-time interpolation and exact solid-sphere oblique impulse mechanics:
+
+$$v_x^+ = \max\!\left(\frac{5}{7} v_x^-,\; v_x^- - \mu(1 + e)|v_{\text{in}}|\right)$$
+
+Runs in **`~100–225 µs/frame` (`4.4–10.1 kHz`)** on a single CPU core, collapsing a blind prior $e \sim \mathcal{U}[0.05, 0.95]$ within `< 170 ms` of first contact.
+
+### 4. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
+Computes exact mass, CoM, and principal diagonal inertia tensors for primitives (`box`, `cylinder`, `sphere`), arbitrary 3D point-mass clouds (central tensor + `eigvalsh`), multi-point static balance tests, and nonlinear large-angle compound-pendulum swings (RK4 + Steiner's theorem). Every `InertiaEstimate` enforces $m > 0$, $I_i > 0$, and the rigid-body triangle inequalities ($I_i + I_j \ge I_k$).
+
+---
+
+## Measured Benchmarks
+
+### A. Real Phone Video — Out-of-Distribution (OOD) Sim-to-Real Transfer
+A golf ball ($m = 45.93\text{ g}$, $r = 21.34\text{ mm}$) was calibrated **once** on a `1.0 m` markerless drop onto hardwood (`--auto-scale-gravity`, `801 px/m`), then evaluated **frozen** (zero re-fitting) on three unseen real phone videos:
+
+| Unseen Real Video (60 FPS) | Real Apex | MuJoCo Default (`0.02, 1.0`) | Frozen `golf_ball.xml` | Trajectory RMSE (Default → Calibrated) | Gain |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `drop_0_5m.mp4` | `17.6 cm` | `2.1 cm` (`88.1%` err) | `14.6 cm` (`16.8%` err) | `68.2 mm` → **`27.1 mm`** | **`2.5×`** |
+| `drop_1_5m.mp4` | `40.5 cm` | `2.2 cm` (`94.7%` err) | `47.1 cm` (`16.4%` err) | `204.7 mm` → **`60.3 mm`** | **`3.4×`** |
+| `throw.mp4` (oblique) | `4.0 cm` | `2.1 cm` (`47.3%` err) | `5.0 cm` (`26.8%` err) | `8.6 mm` → **`5.6 mm`** | **`1.5×`** |
+
+### B. Offline Contact SysID vs. SOTA & Official Baselines (`benchmarks/sota_sysid_benchmark.py`)
+1. **Real 3-height golf ball (`0.5 m`, `1.0 m`, `1.5 m`):**
+   - MuJoCo Default: `136.74 mm` RMSE
+   - Textbook Bilateral Formula ($\zeta = -\ln e / \sqrt{\pi^2 + \ln^2 e}$): `62.92 mm` RMSE
+   - Gauss-Newton / TRF (`mujoco.sysid` algorithm, fixed `solimp`): `31.66 mm` RMSE (`4.09 s`)
+   - Black-Box Global DE (CMA-ES / Optuna baseline, fixed `solimp`): `31.64 mm` RMSE (`8.04 s`)
+   - **Ours (Unilateral Warm-Start + Joint `solref, solimp`):** **`30.70 mm`** RMSE (`7.24 s`), cutting `1.5 m` RMSE to **`20.28 mm`** by discovering floor softening (`d0 = 0.981 > dwidth = 0.804`).
+2. **Bilateral Formula Bias on Noisy 60 FPS Synthetic Drops (Bounce 1 Apex Error):**
+   - `dr = 0.15`: Bilateral `4.32%` vs. **Ours `2.64%`**
+   - `dr = 0.45`: Bilateral `42.77%` vs. **Ours `1.01%`** (`42×` more accurate)
+   - `dr = 0.85`: Bilateral `92.70%` vs. **Ours `0.25%`** (`370×` more accurate)
+
+### C. Closed-Loop Bounce-Intercept MPC (`benchmarks/catch_mpc.py`)
+2-DOF actuated catching paddle (`5.5 cm` cup radius, `3.0 m/s` max speed, `60 FPS` vision with `3 mm` noise):
+
+| Suite | MuJoCo Default | Blind DR | Offline Calibrated | Online EKF | **Ours: 2D `(e, mu)` PF-MPC** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Suite A: Real Golf Ball** (`0.5–1.5 m`) | `0%` (`35.9 cm`) | `0%` (`8.3 cm`) | `70%` (`4.7 cm`) | `100%` (`2.0 cm`) | **`100%` (`0.75 cm`)** |
+| **Suite B: Unseen Materials** ($e \in [0.23, 0.82]$) | `0%` (`26.4 cm`) | `4%` (`17.2 cm`) | `8%` (`24.1 cm`) | `71%` (`4.0 cm`) | **`79%` (`2.64 cm`, `4.5 kHz`)** |
+
+---
+
+## Repository Structure
+
+```text
+physics-profiler/
+├── tracker/
+│   ├── aruco_calib.py        # ArUco DICT_4X4_50 pixel-to-meter scale & ramp tilt theta(t)
+│   └── motion_track.py       # Deduplicated median-bg subpixel centroid tracker
+├── physics/
+│   ├── friction.py           # Savitzky-Golay + rotating-frame Newton-Euler slip-onset solver
+│   ├── restitution.py        # Sub-frame apex detection + unilateral inversion + MuJoCo oracle
+│   ├── joint_sysid.py        # Multi-trajectory joint (solref, solimp) SysID
+│   ├── online_filter.py      # 4.5-10 kHz 2D (e, mu) recursive Bayesian particle filter
+│   └── inertia.py            # Primitives, point clouds, balance tests, nonlinear pendulum, checks
+├── export/
+│   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, friction, solref/imp)
+│   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
+├── benchmarks/
+│   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (5 controllers)
+│   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
+├── tests/                    # 39 unit, recovery, adversarial, CLI, and benchmark tests
+├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
+└── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
+```
+
+---
+
+## Quick Start
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install mujoco numpy scipy opencv-contrib-python matplotlib pytest
+
+# Run full verification suite (39 tests)
+.venv/bin/pytest -v
+
+# Profile a real phone drop video (markerless gravity self-calibration + auto-trim + ROI picker)
+PYTHONPATH=. .venv/bin/python profile_video.py run data/real/drop.mp4 \
+  --mode drop --auto-scale-gravity --auto-trim --select-roi \
+  --mass-kg 0.04593 --geom sphere --radius-m 0.02134 --show -o data/output
+
+# Generate a printable 80 mm ArUco marker (with 100 mm verification ruler)
+PYTHONPATH=. .venv/bin/python profile_video.py generate-marker -o data/calibration/aruco_80mm.png
+
+# Aggregate multiple clips into calibrated MuJoCo Domain Randomization ranges
+PYTHONPATH=. .venv/bin/python profile_video.py fit-dr data/output/*_report.json -o data/output/dr_config.json
+
+# Stream live online physics inference from USB webcam or phone IP-camera
+PYTHONPATH=. .venv/bin/python live_webcam.py --camera 0 --ppm 800
+```
+
+---
+
+## Known Physical Limits
+- **Monocular depth drift:** Objects moving significantly toward/away from a single camera require floor-plane homography or stereo depth for exact scale.
+- **Mass observability:** Passive free-fall video cannot separate mass from gravity; mass requires a scale, reference collision, or robot joint-torque probing.
+- **Rigid-body scope:** Deformable cloth, granular media, and liquid slosh fall outside rigid-body MuJoCo `<geom>` contact laws.
