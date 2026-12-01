@@ -8,6 +8,7 @@ from typing import Literal
 import xml.etree.ElementTree as ET
 
 GeomType = Literal["box", "sphere", "cylinder"]
+FrictionCone = Literal["pyramidal", "elliptic"]
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class MJCFBodySpec:
     solref: tuple[float, float] = (0.004, 1.0)
     solimp: tuple[float, float, float] = (0.95, 0.99, 0.001)
     condim: int = 3
+    cone: FrictionCone = "pyramidal"
     density: float = 0.0
     viscosity: float = 0.0
     initial_pos: tuple[float, float, float] = (0.0, 0.0, 0.5)
@@ -72,6 +74,8 @@ def write_mjcf(
         "gravity": _fmt_vec(spec.gravity),
         "integrator": "implicitfast",
     }
+    if spec.cone != "pyramidal":
+        opt_attrs["cone"] = spec.cone
     if spec.density > 0.0:
         opt_attrs["density"] = f"{spec.density:.6g}"
     if spec.viscosity > 0.0:

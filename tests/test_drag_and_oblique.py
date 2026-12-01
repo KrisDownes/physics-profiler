@@ -178,6 +178,7 @@ def test_oblique_contact_recovers_solref_sliding_and_rolling_friction() -> None:
         friction=(true_mu_s, 0.005, true_mu_r),
         solref=(0.004, true_dr),
         condim=6,
+        cone="elliptic",
         initial_pos=(0.0, 0.0, 0.55),
         timestep=1.0 / 6000.0,
     )

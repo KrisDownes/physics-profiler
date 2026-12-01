@@ -23,6 +23,19 @@ class FrictionEstimate:
     fit_rmse_m: float
 
 
+@dataclass(frozen=True)
+class FlatFrictionEstimate:
+    """Estimated kinetic Coulomb friction from a flat-table push/flick deceleration trajectory."""
+
+    mu_kinetic: float
+    initial_speed_mps: float
+    release_time_s: float
+    stop_time_s: float
+    slide_distance_m: float
+    slide_dir_xy: tuple[float, float]
+    fit_rmse_m: float
+
+
 def _validate_inputs(
     t: NDArray[np.float64],
     theta_rad: NDArray[np.float64],
@@ -336,5 +349,138 @@ def estimate_inclined_plane_friction(
         mu_kinetic=mu_kinetic,
         slip_onset_time_s=ts_hat,
         slip_onset_angle_rad=th_slip,
+        fit_rmse_m=rmse,
+    )
+
+
+def estimate_flat_surface_friction(
+    t: NDArray[np.float64],
+    xy_m: NDArray[np.float64],
+    *,
+    gravity: float = 9.81,
+    auto_trim_push: bool = True,
+) -> FlatFrictionEstimate:
+    """Identify kinetic Coulomb friction ``mu_k`` from a flat-surface push/flick slide.
+
+    Accepts either 2D tabletop metric coordinates ``(N, 2)`` (e.g., from
+    ``tracker.plane_calib.project_pixels_to_plane``) or 1D displacement ``(N,)``.
+    Automatically trims any initial hand/actuator push acceleration phase (when
+    ``auto_trim_push=True``) and fits the exact C1 piecewise-parabolic Coulomb stopping
+    law ``s(tau) = s0 + v0 * tau_eff - 0.5 * mu_k * g * tau_eff^2`` with
+    ``tau_eff = min(tau, v0 / (mu_k * g))`` directly in position space via Huber loss.
+    """
+    if gravity <= 0.0 or not np.isfinite(gravity):
+        raise ValueError("gravity must be finite and strictly positive")
+
+    t_arr = np.asarray(t, dtype=np.float64)
+    pos_arr = np.asarray(xy_m, dtype=np.float64)
+    if t_arr.ndim != 1 or len(t_arr) < 10:
+        raise ValueError("t must be a 1D array with at least 10 samples")
+    if not (np.all(np.isfinite(t_arr)) and np.all(np.isfinite(pos_arr))):
+        raise ValueError("Input arrays must not contain NaN or Inf")
+    if np.any(np.diff(t_arr) <= 0.0):
+        raise ValueError("Timestamps t must be strictly monotonically increasing")
+
+    if pos_arr.ndim == 1:
+        if len(pos_arr) != len(t_arr):
+            raise ValueError("t and xy_m must have identical lengths")
+        s_raw = pos_arr - float(pos_arr[0])
+        if float(np.median(s_raw[-max(3, len(s_raw) // 6) :])) < 0.0:
+            s_raw = -s_raw
+            slide_dir = (-1.0, 0.0)
+        else:
+            slide_dir = (1.0, 0.0)
+    elif pos_arr.ndim == 2 and pos_arr.shape[1] == 2 and pos_arr.shape[0] == len(t_arr):
+        centered = pos_arr - np.mean(pos_arr, axis=0, keepdims=True)
+        _, svals, vt = np.linalg.svd(centered, full_matrices=False)
+        if float(svals[0]) < 1e-4:
+            raise ValueError("No sliding motion detected on flat surface")
+        u = vt[0].copy()
+        disp_vec = np.median(pos_arr[-max(3, len(pos_arr) // 6) :], axis=0) - np.median(
+            pos_arr[: max(3, len(pos_arr) // 6)], axis=0
+        )
+        if float(np.dot(disp_vec, u)) < 0.0:
+            u = -u
+        s_raw = (pos_arr - pos_arr[0]) @ u
+        slide_dir = (float(u[0]), float(u[1]))
+    else:
+        raise ValueError("xy_m must have shape (N,) or (N, 2) matching len(t)")
+
+    # Estimate sensor noise via 2nd differences on uniform grid
+    t_u = np.linspace(float(t_arr[0]), float(t_arr[-1]), len(t_arr), dtype=np.float64)
+    dt_u = float(t_u[1] - t_u[0])
+    s_u = np.interp(t_u, t_arr, s_raw)
+    d2s = np.diff(s_u, n=2)
+    sigma_s = float(np.median(np.abs(d2s))) * (1.4826 / np.sqrt(6.0))
+
+    # Locate release index (strictly after peak push velocity if an initial push occurred)
+    release_idx = 0
+    if auto_trim_push and len(t_arr) >= 14:
+        win = min(
+            len(t_u) if len(t_u) % 2 == 1 else len(t_u) - 1,
+            max(7, int(round(0.14 / max(dt_u, 1e-4))) | 1),
+        )
+        poly = min(3, win - 2)
+        v_sg = savgol_filter(s_u, window_length=win, polyorder=poly, deriv=1, delta=dt_u)
+        pk_u = int(np.argmax(v_sg))
+        v_max = float(v_sg[pk_u])
+        if pk_u >= 3 and v_max > 0.05 and float(v_sg[0]) < 0.85 * v_max:
+            t_pk = float(t_u[pk_u])
+            release_idx = min(len(t_arr) - 8, int(np.searchsorted(t_arr, t_pk)) + 2)
+
+    t_fit = t_arr[release_idx:]
+    s_fit = s_raw[release_idx:]
+    if len(t_fit) < 8:
+        raise ValueError("Insufficient samples after push release to estimate kinetic friction")
+
+    total_disp = float(np.max(s_fit) - s_fit[0])
+    if total_disp < max(0.02, 5.0 * sigma_s):
+        raise ValueError("Post-release sliding displacement is too small to identify friction")
+
+    t_rel = float(t_fit[0])
+    tau = t_fit - t_rel
+
+    # Warm-start (s0, v0, mu_k) from active moving prefix
+    v_grad = np.gradient(median_filter(s_fit, size=min(5, len(s_fit))), t_fit)
+    v0_guess = max(0.15, float(np.median(v_grad[: min(4, len(v_grad))])))
+    active = v_grad >= max(0.03, 0.12 * v0_guess)
+    if int(np.sum(active)) >= 5:
+        stop_pos = np.where(~active)[0]
+        n_act = int(stop_pos[0]) if (len(stop_pos) > 0 and int(stop_pos[0]) >= 5) else len(tau)
+        p_q = np.polyfit(tau[:n_act], s_fit[:n_act], 2)
+        mu_guess = float(np.clip(-2.0 * float(p_q[0]) / gravity, 0.02, 2.0))
+        v0_guess = float(np.clip(float(p_q[1]), 0.05, 30.0))
+        s0_guess = float(p_q[2])
+    else:
+        mu_guess = float(np.clip((v0_guess * v0_guess) / (2.0 * gravity * max(total_disp, 0.02)), 0.02, 2.0))
+        s0_guess = float(s_fit[0])
+
+    def _model_s(params: NDArray[np.float64]) -> NDArray[np.float64]:
+        s0_v, v0_v, mu_v = float(params[0]), float(params[1]), float(params[2])
+        t_stop_rel = v0_v / (mu_v * gravity)
+        tau_eff = np.minimum(tau, t_stop_rel)
+        return s0_v + v0_v * tau_eff - 0.5 * mu_v * gravity * tau_eff * tau_eff
+
+    opt = least_squares(
+        lambda p: _model_s(p) - s_fit,
+        x0=np.array([s0_guess, v0_guess, mu_guess], dtype=np.float64),
+        bounds=([-np.inf, 0.01, 0.005], [np.inf, 50.0, 3.0]),
+        loss="soft_l1",
+        f_scale=max(0.004, 2.5 * sigma_s),
+    )
+
+    s0_hat, v0_hat, mu_hat = float(opt.x[0]), float(opt.x[1]), float(opt.x[2])
+    res = s_fit - _model_s(opt.x)
+    rmse = float(np.sqrt(np.mean(res * res)))
+    t_stop_abs = t_rel + v0_hat / (mu_hat * gravity)
+    slide_dist = (v0_hat * v0_hat) / (2.0 * mu_hat * gravity)
+
+    return FlatFrictionEstimate(
+        mu_kinetic=mu_hat,
+        initial_speed_mps=v0_hat,
+        release_time_s=t_rel,
+        stop_time_s=t_stop_abs,
+        slide_distance_m=slide_dist,
+        slide_dir_xy=slide_dir,
         fit_rmse_m=rmse,
     )

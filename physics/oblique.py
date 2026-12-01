@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 from scipy.optimize import least_squares, minimize
 from scipy.special import huber
 
-from export.mjcf_writer import MJCFBodySpec, write_mjcf
+from export.mjcf_writer import FrictionCone, MJCFBodySpec, write_mjcf
 from physics.restitution import (
     ballistic_drag_state,
     detect_bounce_apexes,
@@ -108,6 +108,7 @@ def estimate_oblique_contact(
     gravity: float = 9.81,
     solref_timeconst: float = 0.004,
     solimp: tuple[float, float, float] = (0.95, 0.99, 0.001),
+    cone: FrictionCone = "elliptic",
     estimate_drag: bool = False,
     use_mujoco_oracle: bool = True,
 ) -> ObliqueContactEstimate:
@@ -232,6 +233,7 @@ def estimate_oblique_contact(
         solref=(solref_timeconst, dr_init),
         solimp=solimp,
         condim=6,
+        cone=cone,
         density=density_mj,
         initial_pos=(x0_init, 0.0, z0_init),
         gravity=(0.0, 0.0, -gravity),

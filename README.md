@@ -10,14 +10,19 @@ Built exclusively on **pure Python, NumPy, SciPy, MuJoCo, OpenCV, and Matplotlib
 
 ## Physical Formulation
 
-### 1. Inclined-Plane Friction (`physics/friction.py`)
+### 1. Friction Identification — Ramp & Flat-Table Push/Flick (`physics/friction.py`)
 Raw second-order finite differencing of noisy 60 FPS pixel centroids amplifies position jitter by $\sim \sqrt{6}\,\sigma_x / \Delta t^2 \approx 17\text{ m/s}^2$ for $\sigma_x = 2\text{ mm}$. Instead, we initialize with Savitzky-Golay filtered derivatives ($\mu_k = \tan\theta - a/(g\cos\theta)$) and refine directly in position space via the exact rotating-frame Newton-Euler ramp equations:
 
 $$N/m = \max\!\bigl(0,\; g\cos\theta - 2\dot{x}\dot{\theta} - x\ddot{\theta}\bigr), \qquad \ddot{x} = g\sin\theta + x\dot{\theta}^2 - \mu_k (N/m)$$
 
-with Huber loss and parsimonious 1-DOF ($\mu_s = \mu_k$) vs. 2-DOF ($\mu_k < \mu_s$) model selection to prevent onset collinearity ($\partial x / \partial t_s = 0$ when $\mu_k = \mu_s$).
+with Huber loss and parsimonious 1-DOF ($\mu_s = \mu_k$) vs. 2-DOF ($\mu_k < \mu_s$) model selection to prevent onset collinearity ($\partial x / \partial t_s = 0$ when $\mu_k = \mu_s$). For ramp-free tabletop setups, `estimate_flat_surface_friction` automatically trims the initial push/flick acceleration phase and fits the exact $C^1$ piecewise-parabolic stopping law $s(\tau) = s_0 + v_0 \tau_{\text{eff}} - \frac{1}{2}\mu_k g \tau_{\text{eff}}^2$ ($\tau_{\text{eff}} = \min(\tau, v_0 / (\mu_k g))$) directly to 2D metric tabletop slides.
 
-### 2. Unilateral Contact Restitution & Joint `(solref, solimp)` SysID (`physics/restitution.py`, `physics/joint_sysid.py`)
+### 2. 3D Floor/Tabletop Pose & Ray-Plane Reconstruction (`tracker/plane_calib.py`)
+Robot cameras and desk webcams are almost never fronto-parallel to the motion plane. From a single flat ArUco marker (or $\ge 4$ coplanar table points), `calibrate_plane_from_aruco` solves full 3D camera pose $(R, \mathbf{t})$ via `SOLVEPNP_IPPE_SQUARE` + Levenberg-Marquardt refinement:
+- **Height-aware tabletop projection (`project_pixels_to_plane(..., z_height_m=...)`):** Intersects camera rays with $Z = z_{\text{centroid}}$, cutting tilted-camera parallax error on a 4 cm box from `> 45 mm` to `< 5 mm`.
+- **3D vertical-plane bounce reconstruction (`reconstruct_3d_vertical_plane_trajectory`):** Fits the horizontal travel line through floor contact points and intersects every camera ray with that vertical plane, recovering `< 5 mm` height RMSE on diagonal bounces moving away from a tilted camera (with `cone="elliptic"` in `export/mjcf_writer.py` to eliminate MuJoCo's `pyramidal` cone diagonal friction bias and lateral swerve).
+
+### 3. Unilateral Contact Restitution & Joint `(solref, solimp)` SysID (`physics/restitution.py`, `physics/joint_sysid.py`)
 MuJoCo models contact as a **unilateral** ($f_n = -kr - b\dot{r} \ge 0$) spring-damper parameterized by `solref = (timeconst, dampratio)` and depth-dependent impedance `solimp = (d0, dwidth, width)`. Because separation occurs when $f_n = 0$ rather than $r = 0$, the exact zero-gravity restitution law (Schwager & Pöschel, 2007) is:
 
 $$e(\zeta) = \begin{cases} \exp\!\left(-\dfrac{\zeta}{\sqrt{1-\zeta^2}}\,\operatorname{atan2}\!\left(2\zeta\sqrt{1-\zeta^2},\; 2\zeta^2 - 1\right)\right), & 0 < \zeta < 1 \\[6pt] e^{-2} \approx 0.1353, & \zeta = 1 \\[4pt] \exp\!\left(-\dfrac{2\zeta}{\sqrt{\zeta^2-1}}\,\ln\!\left(\zeta + \sqrt{\zeta^2-1}\right)\right), & \zeta > 1 \end{cases}$$
@@ -26,10 +31,10 @@ We invert $e(\zeta)$ to machine precision (`brentq`) as an analytical warm-start
 
 For light objects (ping-pong balls, foam, empty boxes), `estimate_drag=True` solves the exact closed-form quadratic aerodynamic drag equation ($\ddot{z} = -g - k_d \dot{z}|\dot{z}|$) with BIC parsimony selection and maps $k_d$ directly to MuJoCo's inertia-box fluid density (`<option density="...">`, $\rho = 2 m k_d / (b_x b_y)$). On a noisy 60 FPS ping-pong ball drop (`m = 2.7 g`, `r = 20 mm`, $\rho = 1.225\text{ kg/m}^3$), enabling drag cuts restitution error from **`15.2%` → `0.48%`** and trajectory RMSE from **`18.1 mm` → `1.7 mm`** (`10.5×`) while BIC rejects spurious drag (`k_d = 0`) on heavy objects.
 
-### 3. Joint 2D Oblique Toss & Rolling Resistance (`physics/oblique.py`)
+### 4. Joint 2D Oblique Toss & Rolling Resistance (`physics/oblique.py`)
 From a single 2D side-on oblique toss `(t, x, z)`, `estimate_oblique_contact` jointly calibrates `solref`, tangential Coulomb sliding friction ($\mu_s$), and `condim="6"` rolling resistance ($\mu_r$) by warm-starting from rigid-body oblique impulse mechanics (automatically flagging the rolling-without-slipping lower-bound regime) and post-bounce deceleration ($\mu_r = |a_{\text{roll}}| r (1 + \kappa)/g$), then refining jointly against a headless `condim="6"` MuJoCo 2D forward oracle.
 
-### 4. Real-Time 2D `(e, mu)` Online Particle Filter & Risk-Sensitive Particle MPC (`physics/online_filter.py`)
+### 5. Real-Time 2D `(e, mu)` Online Particle Filter & Risk-Sensitive Particle MPC (`physics/online_filter.py`)
 A 512-particle recursive Bayesian filter with sub-frame impact-time interpolation and exact solid-sphere oblique impulse mechanics:
 
 $$v_x^+ = \max\!\left(\frac{5}{7} v_x^-,\; v_x^- - \mu(1 + e)|v_{\text{in}}|\right)$$
@@ -40,7 +45,7 @@ $$\mathbf{p}^* = \frac{\sum_{i=1}^{N} (w_i / \Delta t_i^2)\,\mathbf{p}_i^*}{\sum
 
 which automatically hedges toward short-horizon, low-$e$ impacts before bounce while collapsing to the exact intercept once the posterior sharpens.
 
-### 5. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
+### 6. Rigid-Body Inertia & Physical Validity (`physics/inertia.py`)
 Computes exact mass, CoM, and principal diagonal inertia tensors for primitives (`box`, `cylinder`, `sphere`), arbitrary 3D point-mass clouds (central tensor + `eigvalsh`), multi-point static balance tests, and nonlinear large-angle compound-pendulum swings (RK4 + Steiner's theorem). Every `InertiaEstimate` enforces $m > 0$, $I_i > 0$, and the rigid-body triangle inequalities ($I_i + I_j \ge I_k$).
 
 ---
@@ -84,21 +89,22 @@ Harsh fair benchmark: 2-DOF actuated catching paddle (`5.5 cm` cup radius, `2.5 
 physics-profiler/
 ├── tracker/
 │   ├── aruco_calib.py        # ArUco DICT_4X4_50 pixel-to-meter scale & ramp tilt theta(t)
+│   ├── plane_calib.py        # 3D floor/tabletop solvePnP pose & monocular ray-plane projection
 │   └── motion_track.py       # Deduplicated median-bg subpixel centroid tracker
 ├── physics/
-│   ├── friction.py           # Savitzky-Golay + rotating-frame Newton-Euler slip-onset solver
+│   ├── friction.py           # Rotating-frame ramp & flat-table push/flick Coulomb friction
 │   ├── restitution.py        # Sub-frame apex detection, quadratic drag, unilateral inversion & oracle
 │   ├── oblique.py            # Joint 2D oblique-impact (solref, mu_slide, mu_roll) condim=6 SysID
 │   ├── joint_sysid.py        # Multi-trajectory joint (solref, solimp) SysID
 │   ├── online_filter.py      # 4.1 kHz 2D (e, mu) particle filter + Risk-Sensitive Particle MPC
 │   └── inertia.py            # Primitives, point clouds, balance tests, nonlinear pendulum, checks
 ├── export/
-│   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, condim, density, solref)
+│   ├── mjcf_writer.py        # Self-contained MJCF (.xml) emitter (<inertial>, condim, cone, density)
 │   └── verify_overlay.py     # Headless MuJoCo rollout verification + Sim-vs-Real plot & JSON
 ├── benchmarks/
 │   ├── catch_mpc.py          # Closed-loop 2-DOF bounce-intercept MPC benchmark (6 controllers)
 │   └── sota_sysid_benchmark.py # Head-to-head offline SysID benchmark vs. SOTA baselines
-├── tests/                    # 44 unit, recovery, adversarial, CLI, drag, oblique & benchmark tests
+├── tests/                    # 50 unit, recovery, adversarial, 3D plane, drag, oblique & MPC tests
 ├── profile_video.py          # End-to-end real-video CLI (generate-marker, run, fit-dr)
 └── live_webcam.py            # Live webcam / phone IP-stream / video-replay online inference demo
 ```
@@ -132,6 +138,6 @@ PYTHONPATH=. .venv/bin/python live_webcam.py --camera 0 --ppm 800
 ---
 
 ## Known Physical Limits
-- **Monocular depth drift:** Objects moving significantly toward/away from a single camera require floor-plane homography or stereo depth for exact scale.
+- **Optical-axis degeneracy:** `tracker/plane_calib.py` resolves arbitrary tilted-camera tabletop slides and vertical-plane 3D bounces, except when the vertical motion plane passes directly through the camera optical center (detected and rejected cleanly).
 - **Mass observability:** Passive free-fall video cannot separate mass from gravity; mass requires a scale, reference collision, or robot joint-torque probing.
 - **Rigid-body scope:** Deformable cloth, granular media, and liquid slosh fall outside rigid-body MuJoCo `<geom>` contact laws.
